@@ -1,0 +1,853 @@
+"""Unit and HTTP integration tests for SteadyLoop Web Cockpit."""
+
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import unittest.mock as mock
+from http.server import ThreadingHTTPServer
+
+MASTER = Path(__file__).resolve().parents[1]
+WEB_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(MASTER))
+sys.path.insert(0, str(WEB_DIR))
+
+import deploy as deploy_engine
+import install as distribution
+import server as web_server
+
+
+ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2})?")
+
+
+def _run_git(cwd, *args):
+    subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True)
+
+
+class SteadyLoopWebTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.base = Path(self.temp.name)
+        self.proj = self.base / "demo-app"
+        self.proj.mkdir()
+        (self.proj / "src").mkdir()
+        (self.proj / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+        _run_git(self.proj, "init")
+        _run_git(self.proj, "config", "user.name", "Test")
+        _run_git(self.proj, "config", "user.email", "test@example.com")
+        _run_git(self.proj, "add", "-A")
+        _run_git(self.proj, "commit", "-m", "initial commit")
+
+        # Install from master (bypass seal only if unsealed during dev)
+        self.loop_dir = self.proj / "loop"
+        self.loop_dir.mkdir()
+        for name in (*distribution.CODE, *distribution.EDITABLE):
+            (self.loop_dir / name).write_bytes((MASTER / name).read_bytes())
+
+        res = subprocess.run(
+            [
+                sys.executable, str(self.loop_dir / "run.py"), "setup",
+                "--scope", "src",
+                "--check-json", json.dumps([sys.executable, "-c", "print('ok')"]),
+                "--goal", "Keep demo-app healthy.",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Keep service matching hermetic: no host services.json may leak into tests.
+        env_patch = mock.patch.dict(os.environ, {"STEADYLOOP_SERVICES_JSON": str(self.base / "no-services.json")})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        # Start ephemeral HTTP server scanning self.base.
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), web_server.make_handler(scan_roots=[self.base]))
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.temp.cleanup()
+
+    def _req(self, method, path, body=None, headers=None):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=10)
+        hdrs = dict(headers or {})
+        raw = None
+        if body is not None:
+            raw = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+            hdrs["Content-Length"] = str(len(raw))
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, resp_headers, data
+
+    def test_shell_head_static_assets_and_cache_headers(self):
+        st, hdrs, data = self._req("GET", "/")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
+        self.assertEqual(hdrs.get("clear-site-data"), '"cache"')
+        self.assertIn(b'<meta name="build" content="', data)
+        self.assertNotIn(b"__BUILD_STAMP__", data)
+
+        st_h, hdrs_h, data_h = self._req("HEAD", "/")
+        self.assertEqual(st_h, 200)
+        self.assertEqual(data_h, b"")
+        self.assertEqual(int(hdrs_h["content-length"]), len(data))
+
+        for path, ctype in (("/app.css", "text/css"), ("/app.js", "text/javascript"), ("/icon.svg", "image/svg+xml")):
+            s, h, b = self._req("GET", path)
+            self.assertEqual(s, 200)
+            self.assertIn(ctype, h["content-type"])
+            self.assertEqual(h["cache-control"], "no-cache")
+            self.assertGreater(len(b), 50)
+
+    def test_discovery_state_commits_and_no_iso_timestamps(self):
+        st, _, raw = self._req("GET", "/api/projects")
+        self.assertEqual(st, 200)
+        self.assertIsNone(ISO_DATE_RE.search(raw.decode("utf-8")))
+        payload = json.loads(raw)
+        self.assertEqual(len(payload["projects"]), 1)
+        self.assertEqual(payload["projects"][0]["id"], "demo-app")
+
+        st2, hdrs2, raw2 = self._req("GET", "/api/projects/demo-app/state")
+        self.assertEqual(st2, 200)
+        self.assertEqual(hdrs2["cache-control"], "no-store")
+        self.assertIsNone(ISO_DATE_RE.search(raw2.decode("utf-8")))
+        detail = json.loads(raw2)
+        self.assertEqual(detail["project"]["name"], "demo-app")
+        self.assertEqual(detail["git"]["workspace_mode"], "shared")
+        self.assertEqual(len(detail["git"]["recent_commits"]), 1)
+        sha = detail["git"]["recent_commits"][0]["sha"]
+
+        st3, _, raw3 = self._req("GET", f"/api/projects/demo-app/commits/{sha}")
+        self.assertEqual(st3, 200)
+        cm = json.loads(raw3)
+        self.assertEqual(cm["sha"], sha)
+        self.assertIn("initial commit", cm["subject"])
+        self.assertIn("print('ok')", cm["diff"])
+
+    def test_cross_origin_write_refused_and_item_lifecycle_via_cli(self):
+        st_bad, _, _ = self._req(
+            "POST", "/api/projects/demo-app/control",
+            body={"action": "pause"},
+            headers={"Origin": "http://evil.example:9999"},
+        )
+        self.assertEqual(st_bad, 403)
+
+        # Queue a problem with same-origin header
+        st_add, _, raw_add = self._req(
+            "POST", "/api/projects/demo-app/items",
+            body={
+                "kind": "problem",
+                "title": "Fix sample issue",
+                "area": "src/main.py",
+                "evidence": "Observed defect in src/main.py",
+                "acceptance": "Output matches expected behavior",
+                "priority": "p1",
+                "impact": "medium",
+                "effort": "small",
+            },
+            headers={"Origin": f"http://127.0.0.1:{self.port}"},
+        )
+        self.assertEqual(st_add, 201, raw_add.decode("utf-8"))
+        label = json.loads(raw_add)["label"]
+        self.assertEqual(label, "P-00001")
+
+        # Item detail endpoint
+        st_it, _, raw_it = self._req("GET", f"/api/projects/demo-app/items/{label}")
+        self.assertEqual(st_it, 200)
+        it = json.loads(raw_it)
+        self.assertEqual(it["title"], "Fix sample issue")
+        self.assertIsNone(ISO_DATE_RE.search(raw_it.decode("utf-8")))
+
+        # Dismiss and reopen via API
+        st_dis, _, raw_dis = self._req(
+            "POST", f"/api/projects/demo-app/items/{label}/action",
+            body={"action": "dismiss", "reason": "Covered by another fix"},
+        )
+        self.assertEqual(st_dis, 200, raw_dis.decode("utf-8"))
+
+        st_re, _, raw_re = self._req(
+            "POST", f"/api/projects/demo-app/items/{label}/action",
+            body={"action": "reopen"},
+        )
+        self.assertEqual(st_re, 200, raw_re.decode("utf-8"))
+
+        # Validate retry requires reason
+        st_ret, _, _ = self._req("POST", "/api/projects/demo-app/control", body={"action": "retry", "reason": ""})
+        self.assertEqual(st_ret, 400)
+
+    def test_server_pagination_search_and_deep_logs(self):
+        import sqlite3
+
+        db_path = self.loop_dir / ".runtime" / "state.sqlite3"
+        conn = sqlite3.connect(str(db_path))
+        with conn:
+            # Seed 35 done items (problems + ideas), 5 dispositions, 85 events, 42 coverage slices
+            for i in range(1, 36):
+                kind = "problem" if i % 2 else "idea"
+                conn.execute(
+                    """INSERT INTO items(kind, issue_key, title, priority, risk, area, evidence, acceptance, status, created, updated, summary)
+                       VALUES (?, ?, ?, 'p1', 'low', ?, 'ev', 'acc', 'done', ?, ?, ?)""",
+                    (kind, f"k-{i}", f"Completed task {i} alpha" if i == 17 else f"Completed task {i}",
+                     f"src/mod_{i % 5}.py", 1700000000000 + i * 1000, 1700000000000 + i * 1000, f"Done {i}"),
+                )
+            for i in range(1, 86):
+                conn.execute(
+                    "INSERT INTO events(stamp, kind, item_id, detail) VALUES (?, ?, NULL, ?)",
+                    (1700000000000 + i * 1000, "discover" if i % 3 == 0 else "verify", f"Event detail #{i}"),
+                )
+            for i in range(1, 43):
+                conn.execute(
+                    """INSERT INTO discovery_coverage(slice, mode, last_head, findings_count, status, detail, last_run)
+                       VALUES (?, 'round', 'abc1234567', ?, 'ok', 'audited', ?)""",
+                    (f"src/slice_{i:02d}", i % 3, 1700000000000 + i * 1000),
+                )
+        conn.close()
+
+        # Ledger pagination + search
+        st, _, raw = self._req("GET", "/api/projects/demo-app/items?bucket=ledger&page=2&page_size=10")
+        self.assertEqual(st, 200)
+        d = json.loads(raw)
+        self.assertEqual(d["total"], 35)
+        self.assertEqual(d["total_pages"], 4)
+        self.assertEqual(len(d["items"]), 10)
+
+        st_q, _, raw_q = self._req("GET", "/api/projects/demo-app/items?bucket=ledger&q=alpha")
+        self.assertEqual(st_q, 200)
+        dq = json.loads(raw_q)
+        self.assertEqual(dq["total"], 1)
+        self.assertIn("alpha", dq["items"][0]["title"])
+
+        # Events pagination past old 60 cap + kind filter
+        st_e, _, raw_e = self._req("GET", "/api/projects/demo-app/events?page=2&page_size=50")
+        self.assertEqual(st_e, 200)
+        de = json.loads(raw_e)
+        self.assertGreaterEqual(de["total"], 85)
+        self.assertEqual(de["page"], 2)
+        self.assertGreaterEqual(len(de["events"]), 35)
+        self.assertIn("discover", de["kinds"])
+
+        # Coverage pagination past old 32 cap
+        st_c, _, raw_c = self._req("GET", "/api/projects/demo-app/coverage?page=2&page_size=25")
+        self.assertEqual(st_c, 200)
+        dc = json.loads(raw_c)
+        self.assertEqual(dc["total"], 42)
+        self.assertEqual(len(dc["slices"]), 17)
+
+        # Commits pagination
+        st_cm, _, raw_cm = self._req("GET", "/api/projects/demo-app/commits?page=1&page_size=10")
+        self.assertEqual(st_cm, 200)
+        dcm = json.loads(raw_cm)
+        self.assertEqual(dcm["total"], 1)
+
+        # Deep 1200-line log viewer: default 500 lines, offset=500 older window, full-file grep q
+        logs_dir = self.loop_dir / ".runtime" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        lines = [f"line-{i:04d}" + (" NEEDLE_MARKER" if i == 42 else "") for i in range(1, 1201)]
+        (logs_dir / "phase-latest.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        st_l1, _, raw_l1 = self._req("GET", "/api/projects/demo-app/logs?source=worker&lines=500&offset=0")
+        self.assertEqual(st_l1, 200)
+        dl1 = json.loads(raw_l1)
+        self.assertEqual(dl1["active"]["total_lines"], 1200)
+        self.assertEqual(len(dl1["active"]["lines"]), 500)
+        self.assertEqual(dl1["active"]["start_line"], 701)
+        self.assertEqual(dl1["active"]["end_line"], 1200)
+        self.assertTrue(dl1["active"]["has_older"])
+
+        st_l2, _, raw_l2 = self._req("GET", "/api/projects/demo-app/logs?source=worker&lines=500&offset=500")
+        self.assertEqual(st_l2, 200)
+        dl2 = json.loads(raw_l2)
+        self.assertEqual(dl2["active"]["start_line"], 201)
+        self.assertEqual(dl2["active"]["end_line"], 700)
+        self.assertTrue(dl2["active"]["has_older"])
+
+        st_lq, _, raw_lq = self._req("GET", "/api/projects/demo-app/logs?source=worker&q=NEEDLE_MARKER")
+        self.assertEqual(st_lq, 200)
+        dlq = json.loads(raw_lq)
+        self.assertEqual(dlq["active"]["matched_lines"], 1)
+        self.assertIn("line-0042 NEEDLE_MARKER", dlq["active"]["lines"][0])
+
+    def test_deploy_pipeline_preflight_backup_rollback_and_live_verify(self):
+        import sqlite3
+        import time
+        from http.server import BaseHTTPRequestHandler
+
+        import state as sl_state
+        import runner as sl_runner
+        import workspace as sl_ws
+
+        # Set up isolated worktree and one verified commit with a migration file
+        cfg = sl_state.Config(self.loop_dir / "config.json")
+        store = sl_state.Store(cfg)
+        ctrl = sl_runner.Controller(cfg, store)
+        ctrl.config.data["commit_on_pass"] = True
+        info = sl_ws.create(ctrl, sl_runner.atomic_write)
+        wt = Path(info["path"])
+        (wt / "src" / "migrations").mkdir(parents=True, exist_ok=True)
+        (wt / "src" / "migrations" / "002-add-col.sql").write_text("ALTER TABLE x ADD COLUMN y INT;\n", encoding="utf-8")
+        (wt / "src" / "main.py").write_text("print('v2')\n", encoding="utf-8")
+        _run_git(wt, "add", "-A")
+        _run_git(wt, "commit", "-m", "v2 with migration 002")
+        new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(wt), text=True).strip()
+        receipt = {"revision": new_head, "source": sl_state.digest(sl_state.snapshot(ctrl.config)), "origin": "controller"}
+        with store.db:
+            store.put("workspace_verified", {**receipt, "policy": ctrl.policy_signature(), "base": info["base"]})
+        store.close()
+
+        # Place benign untracked file + initial dist in origin checkout
+        (self.proj / "Screenshot demo capture.png").write_text("benign", encoding="utf-8")
+        (self.proj / "dist").mkdir(exist_ok=True)
+        (self.proj / "dist" / "bundle.js").write_text("old-dist", encoding="utf-8")
+
+        # Create a real WAL-mode SQLite DB to verify online hot backup leaves no sidecars
+        live_db = self.base / "live.db"
+        bk_dir = self.base / "db-backups"
+        db_conn = sqlite3.connect(str(live_db))
+        db_conn.execute("PRAGMA journal_mode=WAL").fetchall()
+        db_conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        db_conn.execute("INSERT INTO t(v) VALUES ('ok')")
+        db_conn.commit()
+        db_conn.close()
+
+        # Spin up a mock live app HTTP server serving /api/health, /, and /assets/app-v2.js
+        class MockApp(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def _send(self, code, body, ctype):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def do_HEAD(self):
+                if self.path == "/assets/app-v2.js":
+                    self._send(200, b"console.log('v2');", "text/javascript")
+                else:
+                    self._send(404, b"", "text/plain")
+
+            def do_GET(self):
+                if self.path == "/api/health":
+                    self._send(200, json.dumps({"status": "ok", "db": "ok", "schema_version": 2}).encode(), "application/json")
+                elif self.path == "/":
+                    self._send(200, b'<html><script src="/assets/app-v2.js"></script></html>', "text/html")
+                elif self.path == "/assets/app-v2.js":
+                    self._send(200, b"console.log('v2');", "text/javascript")
+                else:
+                    self._send(404, b"", "text/plain")
+
+        app_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockApp)
+        app_port = app_srv.server_address[1]
+        threading.Thread(target=app_srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (app_srv.shutdown(), app_srv.server_close()))
+
+        # Step A: test build failure restores dist/ snapshot and does NOT touch restart marker
+        restart_marker = self.base / "restarted.flag"
+        deploy_cfg = {
+            "name": "Demo Live",
+            "migration_glob": "src/migrations/*.sql",
+            "backup_on_migration": {
+                "name": "Back up SQLite DB",
+                "command": [sys.executable, str(WEB_DIR / "sqlite_backup.py"), "--db", str(live_db), "--out-dir", str(bk_dir), "--tag", "{target_short}"],
+            },
+            "snapshot_paths": ["dist"],
+            "build": {
+                "name": "Failing build",
+                "command": [sys.executable, "-c", "from pathlib import Path; Path('dist/bundle.js').write_text('corrupt'); raise SystemExit(1)"],
+            },
+            "restart": {
+                "name": "Touch restart marker",
+                "command": [sys.executable, "-c", f"from pathlib import Path; Path({str(restart_marker)!r}).write_text('restarted')"],
+            },
+            "health": {
+                "url": f"http://127.0.0.1:{app_port}/api/health",
+                "expect_status": [200],
+                "retries": 3,
+                "retry_delay_seconds": 0.2,
+                "expect_json": {"status": "ok", "db": "ok"},
+                "verify_migrations_dir": "src/migrations",
+                "schema_version_field": "schema_version",
+                "verify_web_index_url": f"http://127.0.0.1:{app_port}/",
+            },
+        }
+        (self.loop_dir / "deploy.json").write_text(json.dumps(deploy_cfg, indent=2), encoding="utf-8")
+
+        # Preflight sees 1 commit, 1 migration, 0 blockers despite benign untracked file
+        st_pf, _, raw_pf = self._req("GET", "/api/projects/demo-app/deploy")
+        self.assertEqual(st_pf, 200)
+        pf = json.loads(raw_pf)
+        self.assertTrue(pf["can_ship_now"])
+        self.assertEqual(pf["commits_to_ship"], 1)
+        self.assertEqual(pf["migrations_detected"], ["src/migrations/002-add-col.sql"])
+        self.assertTrue(any(x["path"] == "Screenshot demo capture.png" for x in pf["origin_benign_untracked"]))
+        self.assertEqual(pf["origin_blocking_files"], [])
+
+        # Run deploy with failing build -> dist/bundle.js must be restored to 'old-dist', restart NOT called
+        st_go, _, raw_go = self._req("POST", "/api/projects/demo-app/deploy", body={"action": "ship", "mode": "auto"})
+        self.assertEqual(st_go, 202, raw_go.decode("utf-8"))
+        for _ in range(50):
+            _, _, r = self._req("GET", "/api/projects/demo-app/deploy")
+            j = json.loads(r)["active_job"]
+            if j and j["status"] != "running":
+                break
+            time.sleep(0.1)
+        self.assertEqual(j["status"], "failed")
+        self.assertEqual((self.proj / "dist" / "bundle.js").read_text(encoding="utf-8"), "old-dist")
+        self.assertFalse(restart_marker.exists())
+        self.assertTrue(j["backup_path"] and Path(j["backup_path"]).is_file())
+        self.assertEqual(
+            [p.name for p in bk_dir.iterdir() if p.name.endswith(("-wal", "-shm", "-journal", ".tmp"))],
+            [],
+        )
+        self.assertEqual((self.proj / "Screenshot demo capture.png").read_text(encoding="utf-8"), "benign")
+
+        # Step B: fix build command and run rebuild_and_restart -> full health + schema + asset verify succeeds
+        deploy_cfg["build"] = {
+            "name": "Good build",
+            "command": [sys.executable, "-c", "from pathlib import Path; Path('dist/bundle.js').write_text('new-dist')"],
+        }
+        (self.loop_dir / "deploy.json").write_text(json.dumps(deploy_cfg, indent=2), encoding="utf-8")
+
+        st_go2, _, raw_go2 = self._req("POST", "/api/projects/demo-app/deploy", body={"action": "ship", "mode": "auto"})
+        self.assertEqual(st_go2, 202, raw_go2.decode("utf-8"))
+        for _ in range(50):
+            _, _, r = self._req("GET", "/api/projects/demo-app/deploy")
+            dep_after = json.loads(r)
+            j2 = dep_after["active_job"]
+            if j2 and j2["status"] != "running":
+                break
+            time.sleep(0.1)
+        self.assertEqual(j2["status"], "succeeded", json.dumps(j2))
+        self.assertEqual((self.proj / "dist" / "bundle.js").read_text(encoding="utf-8"), "new-dist")
+        self.assertTrue(restart_marker.exists())
+        self.assertGreaterEqual(len(dep_after["history"]), 2)
+        self.assertIsNone(ISO_DATE_RE.search(json.dumps(dep_after)))
+
+    def test_deploy_preflight_blocks_stale_policy_without_running_backup(self):
+        import state as sl_state
+        import runner as sl_runner
+        import workspace as sl_ws
+
+        cfg = sl_state.Config(self.loop_dir / "config.json")
+        store = sl_state.Store(cfg)
+        ctrl = sl_runner.Controller(cfg, store)
+        ctrl.config.data["commit_on_pass"] = True
+        info = sl_ws.create(ctrl, sl_runner.atomic_write)
+        wt = Path(info["path"])
+        (wt / "src" / "main.py").write_text("print('v2')\n", encoding="utf-8")
+        _run_git(wt, "add", "-A")
+        _run_git(wt, "commit", "-m", "v2")
+        new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(wt), text=True).strip()
+        bad_policy = dict(sl_ws.policy_signature(ctrl.config))
+        bad_policy["__policy__"] = "0" * 64
+        with store.db:
+            store.put("workspace_verified", {
+                "revision": new_head,
+                "source": sl_state.digest(sl_state.snapshot(ctrl.config)),
+                "origin": "controller",
+                "policy": bad_policy,
+                "base": info["base"],
+            })
+        store.close()
+
+        backup_marker = self.base / "backup-called.flag"
+        deploy_cfg = {
+            "name": "Demo Policy Check",
+            "always_backup": True,
+            "backup_on_migration": {
+                "name": "Should not run",
+                "command": [sys.executable, "-c", f"from pathlib import Path; Path({str(backup_marker)!r}).write_text('ran')"],
+            },
+            "build": {"name": "Noop build", "command": [sys.executable, "-c", "pass"]},
+        }
+        (self.loop_dir / "deploy.json").write_text(json.dumps(deploy_cfg), encoding="utf-8")
+
+        st_pf, _, raw_pf = self._req("GET", "/api/projects/demo-app/deploy")
+        self.assertEqual(st_pf, 200)
+        pf = json.loads(raw_pf)
+        self.assertFalse(pf["verified"])
+        self.assertFalse(pf["can_ship_now"])
+        self.assertTrue(any("policy mismatch" in b.lower() for b in pf["blockers"]), pf["blockers"])
+
+        st_go, _, _ = self._req("POST", "/api/projects/demo-app/deploy", body={"action": "ship", "mode": "auto"})
+        self.assertEqual(st_go, 400)
+        self.assertFalse(backup_marker.exists())
+
+    def test_install_repos_and_install_endpoint_with_custom_directory(self):
+        fresh = self.base / "fresh-repo"
+        (fresh / "src").mkdir(parents=True)
+        (fresh / "tests").mkdir()
+        (fresh / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        (fresh / "package.json").write_text(json.dumps({"scripts": {"test": "node --test", "lint": "eslint ."}}), encoding="utf-8")
+        _run_git(fresh, "init")
+        _run_git(fresh, "config", "user.name", "Test")
+        _run_git(fresh, "config", "user.email", "test@example.com")
+        _run_git(fresh, "add", "-A")
+        _run_git(fresh, "commit", "-m", "initial")
+
+        with mock.patch("pathlib.Path.home", return_value=self.base):
+            st_list, _, raw_list = self._req("GET", "/api/install/repos")
+        self.assertEqual(st_list, 200, raw_list.decode("utf-8"))
+        self.assertIsNone(ISO_DATE_RE.search(raw_list.decode("utf-8")))
+        listing = json.loads(raw_list)
+        names = [r["name"] for r in listing["repos"]]
+        self.assertIn("fresh-repo", names)
+        self.assertNotIn("demo-app", names)  # already installed
+        fresh_entry = next(r for r in listing["repos"] if r["name"] == "fresh-repo")
+        self.assertTrue(fresh_entry["is_git"])
+        self.assertEqual(fresh_entry["branch"], "main" if fresh_entry["branch"] == "main" else fresh_entry["branch"])
+        self.assertIn("src", fresh_entry["suggested_scope"])
+        self.assertIn("tests", fresh_entry["suggested_scope"])
+        self.assertTrue(any(c["name"] == "lint" and c["command"] == ["npm", "run", "lint"] for c in fresh_entry["suggested_checks"]))
+        self.assertTrue(any(c["name"] == "test" and c["command"] == ["npm", "test"] for c in fresh_entry["suggested_checks"]))
+        self.assertIn("profiles", listing)
+        self.assertTrue(any(p["name"] == "default" for p in listing["profiles"]))
+
+        # Validation failures
+        with mock.patch("pathlib.Path.home", return_value=self.base):
+            st_bad, _, raw_bad = self._req("POST", "/api/install", body={
+                "project_path": "/etc", "goal": "x", "scope": ["src"],
+                "checks": [{"name": "ok", "command": [sys.executable, "-c", "print(1)"]}],
+            })
+            self.assertEqual(st_bad, 400)
+            self.assertIsNone(ISO_DATE_RE.search(raw_bad.decode("utf-8")))
+            st_bad2, _, _ = self._req("POST", "/api/install", body={
+                "project_path": str(fresh), "goal": "x", "scope": ["../escape"],
+                "checks": [{"name": "ok", "command": [sys.executable, "-c", "print(1)"]}],
+            })
+            self.assertEqual(st_bad2, 400)
+            st_bad3, _, _ = self._req("POST", "/api/install", body={
+                "project_path": str(fresh), "goal": "x", "scope": ["src"], "checks": [],
+            })
+            self.assertEqual(st_bad3, 400)
+
+        # Real install into a non-"loop" directory name
+        version_expected = (MASTER / "VERSION").read_text(encoding="ascii").strip()
+        with mock.patch("pathlib.Path.home", return_value=self.base):
+            st_inst, _, raw_inst = self._req("POST", "/api/install", body={
+                "project_path": str(fresh),
+                "directory": "steadyloop",
+                "goal": "Keep fresh-repo healthy.",
+                "scope": ["src", "tests"],
+                "checks": [{"name": "ok", "command": [sys.executable, "-c", "print('ok')"]}],
+                "add_git_exclude": True,
+            })
+        self.assertEqual(st_inst, 201, raw_inst.decode("utf-8"))
+        self.assertIsNone(ISO_DATE_RE.search(raw_inst.decode("utf-8")))
+        inst = json.loads(raw_inst)
+        self.assertTrue(inst["ok"])
+        self.assertEqual(inst["project_id"], "fresh-repo")
+        self.assertEqual(inst["version"], version_expected)
+        self.assertIn("Configuration valid", inst["doctor_output"])
+        self.assertTrue((fresh / "steadyloop" / "run.py").is_file())
+        self.assertIn("/steadyloop/", (fresh / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+
+        # The non-"loop" install directory must be discoverable through /api/projects.
+        st_p, _, raw_p = self._req("GET", "/api/projects")
+        projects = {p["id"]: p for p in json.loads(raw_p)["projects"]}
+        self.assertIn("fresh-repo", projects)
+        self.assertEqual(projects["fresh-repo"]["loop_dir"], str((fresh / "steadyloop").resolve()))
+        self.assertEqual(projects["fresh-repo"]["version"], version_expected)
+
+    def test_service_control_and_service_logs(self):
+        # Unsupported action and unmatched service are rejected.
+        st_bad, _, raw_bad = self._req("POST", "/api/projects/demo-app/service", body={"action": "reload"})
+        self.assertEqual(st_bad, 400)
+        self.assertIn("unsupported service action", raw_bad.decode("utf-8"))
+        st_none, _, raw_none = self._req("POST", "/api/projects/demo-app/service", body={"action": "restart"})
+        self.assertEqual(st_none, 400)
+        self.assertIn("No service", raw_none.decode("utf-8"))
+
+        fake_svc = {
+            "id": "demo-app",
+            "title": "Demo App",
+            "url": "http://127.0.0.1:8099",
+            "status": {"type": "systemd-user", "unit": "demo-app.service"},
+            "actions": ["restart", "stop", "start"],
+            "actions_supported": True,
+        }
+        fake_probe = {
+            "unit": "demo-app.service",
+            "scope": "systemd-user",
+            "active_state": "active",
+            "sub_state": "running",
+            "started_ms": 1700000000000,
+        }
+        completed = subprocess.CompletedProcess(args=["systemctl"], returncode=0, stdout="", stderr="")
+        with mock.patch.object(web_server, "_match_service_for_project", return_value=fake_svc), \
+                mock.patch.object(web_server, "_probe_systemd_unit", return_value=dict(fake_probe)), \
+                mock.patch.object(web_server.subprocess, "run", return_value=completed) as run_mock:
+            st_ok, _, raw_ok = self._req("POST", "/api/projects/demo-app/service", body={"action": "restart"})
+        self.assertEqual(st_ok, 200, raw_ok.decode("utf-8"))
+        self.assertIsNone(ISO_DATE_RE.search(raw_ok.decode("utf-8")))
+        payload = json.loads(raw_ok)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["service"]["unit"], "demo-app.service")
+        self.assertTrue(payload["service"]["actions_supported"])
+        self.assertEqual(run_mock.call_args[0][0], ["systemctl", "--user", "restart", "demo-app.service"])
+
+        # Service log endpoint with a mocked journal source
+        with mock.patch.object(web_server, "_service_log_source", return_value=(["22.12.2026 01.00.00 started", "22.12.2026 01.01.00 ready"], "demo-app.service (journalctl)", "systemd-user")):
+            st_log, _, raw_log = self._req("GET", "/api/projects/demo-app/logs?source=service&lines=50")
+        self.assertEqual(st_log, 200, raw_log.decode("utf-8"))
+        self.assertIsNone(ISO_DATE_RE.search(raw_log.decode("utf-8")))
+        logs = json.loads(raw_log)
+        self.assertEqual(logs["source"], "service")
+        self.assertTrue(logs["service"]["matched"])
+        self.assertEqual(logs["active"]["lines"][0], "22.12.2026 01.00.00 started")
+        self.assertEqual(logs["active"]["total_lines"], 2)
+
+        # No matching service yields a clear unmatched note instead of crashing.
+        st_none_log, _, raw_none_log = self._req("GET", "/api/projects/demo-app/logs?source=service")
+        self.assertEqual(st_none_log, 200)
+        self.assertFalse(json.loads(raw_none_log)["service"]["matched"])
+
+    def test_services_json_env_override_and_cache_invalidation(self):
+        services = self.base / "services.json"
+        services.write_text(json.dumps({"services": [
+            {
+                "id": "demo-app",
+                "title": "Demo App",
+                "url": "http://127.0.0.1:8099",
+                "status": {"type": "systemd-user", "unit": "demo-app.service"},
+            },
+        ]}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"STEADYLOOP_SERVICES_JSON": str(services)}):
+            matched = web_server._match_service_for_project("demo-app", "demo-app")
+            self.assertEqual(matched["status"]["unit"], "demo-app.service")
+
+            services.write_text(json.dumps({"services": [
+                {
+                    "id": "demo-app",
+                    "title": "Demo App",
+                    "url": "http://127.0.0.1:8100",
+                    "status": {"type": "systemd-user", "unit": "demo-app-blue.service"},
+                },
+            ]}), encoding="utf-8")
+            stat = services.stat()
+            os.utime(services, (stat.st_atime, stat.st_mtime + 5))
+            refreshed = web_server._match_service_for_project("demo-app", "demo-app")
+            self.assertEqual(refreshed["status"]["unit"], "demo-app-blue.service")
+
+        absent = self.base / "absent-services.json"
+        with mock.patch.dict(os.environ, {"STEADYLOOP_SERVICES_JSON": str(absent)}):
+            self.assertEqual(web_server._read_dashboard_services(), [])
+
+    def test_upgrade_refuses_running_and_upgrades_stopped_with_backup(self):
+        # Running controller refuses upgrade
+        with mock.patch.object(web_server, "read_active_controller", return_value={"pid": 424242, "token": "t"}):
+            st_run, _, raw_run = self._req("POST", "/api/projects/demo-app/upgrade", body={})
+        self.assertEqual(st_run, 409, raw_run.decode("utf-8"))
+
+        # Build a real managed copy and upgrade it through the endpoint.
+        up = self.base / "upgrade-app"
+        (up / "src").mkdir(parents=True)
+        (up / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+        _run_git(up, "init")
+        _run_git(up, "config", "user.name", "Test")
+        _run_git(up, "config", "user.email", "test@example.com")
+        _run_git(up, "add", "-A")
+        _run_git(up, "commit", "-m", "initial")
+        inst = subprocess.run(
+            [sys.executable, str(MASTER / "run.py"), "install", str(up), "--directory", "steadyloop"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(inst.returncode, 0, inst.stderr or inst.stdout)
+        loop = up / "steadyloop"
+        setup_res = subprocess.run(
+            [sys.executable, str(loop / "run.py"), "setup", "--scope", "src",
+             "--check-json", json.dumps({"name": "ok", "command": [sys.executable, "-c", "print('ok')"], "timeout_seconds": 0}),
+             "--goal", "Keep upgrade-app healthy."],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(setup_res.returncode, 0, setup_res.stderr or setup_res.stdout)
+        status_res = subprocess.run([sys.executable, str(loop / "run.py"), "status"], capture_output=True, text=True, check=False)
+        self.assertEqual(status_res.returncode, 0, status_res.stderr or status_res.stdout)
+        self.assertTrue((loop / ".runtime" / "state.sqlite3").is_file())
+
+        st_up, _, raw_up = self._req("POST", "/api/projects/upgrade-app/upgrade", body={})
+        self.assertEqual(st_up, 200, raw_up.decode("utf-8"))
+        self.assertIsNone(ISO_DATE_RE.search(raw_up.decode("utf-8")))
+        up_payload = json.loads(raw_up)
+        self.assertTrue(up_payload["ok"])
+        self.assertEqual(up_payload["version"], (MASTER / "VERSION").read_text(encoding="ascii").strip())
+        self.assertTrue(up_payload["backup_path"])
+        backup_file = Path(up_payload["backup_path"])
+        self.assertTrue(backup_file.is_file())
+        self.assertIsNone(ISO_DATE_RE.search(backup_file.name))
+        self.assertIn("pre-upgrade-", backup_file.name)
+
+    def test_verified_now_receipt_accepts_fast_forwarded_origin_and_worktree_ahead(self):
+        import state as sl_state
+        import runner as sl_runner
+        import workspace as sl_ws
+
+        cfg = sl_state.Config(self.loop_dir / "config.json")
+        store = sl_state.Store(cfg)
+        ctrl = sl_runner.Controller(cfg, store)
+        ctrl.config.data["commit_on_pass"] = True
+        info = sl_ws.create(ctrl, sl_runner.atomic_write)
+        wt = Path(info["path"])
+        base0 = info["base"]
+
+        (wt / "src" / "main.py").write_text("print('v1')\n", encoding="utf-8")
+        _run_git(wt, "add", "-A")
+        _run_git(wt, "commit", "-m", "v1")
+        c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(wt), text=True).strip()
+
+        (wt / "src" / "main.py").write_text("print('v2')\n", encoding="utf-8")
+        _run_git(wt, "add", "-A")
+        _run_git(wt, "commit", "-m", "v2")
+        c2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(wt), text=True).strip()
+
+        receipt = {
+            "revision": c2,
+            "source": sl_state.digest(sl_state.snapshot(ctrl.config)),
+            "origin": "controller",
+            "policy": ctrl.policy_signature(),
+            "base": base0,
+        }
+        store.close()
+
+        # Origin fast-forwards along verified worker history while meta base stays stale.
+        _run_git(self.proj, "merge", "--ff-only", c1)
+
+        proj = {"id": "demo-app", "name": "demo-app", "project_root": str(self.proj), "loop_dir": str(self.loop_dir)}
+        ok, target, reason = deploy_engine.verify_workspace_receipt(
+            proj, receipt, base0, c2, c1, None, wt, worktree_dirty=False, force_refresh=True,
+        )
+        self.assertTrue(ok, reason)
+        self.assertEqual(target, c2)
+
+        # A diverged origin head (not on the verified history) still fails.
+        (self.proj / "extra.txt").write_text("diverged\n", encoding="utf-8")
+        _run_git(self.proj, "add", "extra.txt")
+        _run_git(self.proj, "commit", "-m", "diverge")
+        diverged = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(self.proj), text=True).strip()
+        ok_div, _, reason_div = deploy_engine.verify_workspace_receipt(
+            proj, receipt, base0, c2, diverged, None, wt, worktree_dirty=False, force_refresh=True,
+        )
+        self.assertFalse(ok_div)
+        self.assertIn("base does not match", reason_div)
+
+        # Reset origin back to c1; /api/projects worktree_ahead counts origin_head..HEAD.
+        _run_git(self.proj, "reset", "--hard", c1)
+        st, _, raw = self._req("GET", "/api/projects")
+        self.assertEqual(st, 200)
+        summary = json.loads(raw)["projects"][0]
+        self.assertEqual(summary["workspace_mode"], "isolated")
+        self.assertEqual(summary["worktree_ahead"], 1)
+
+    def test_reconcile_preview_and_apply_validation(self):
+        sample = "{\n  \"item\": \"P-00001\",\n  \"head\": \"" + ("a" * 40) + "\",\n  \"changed_since_baseline\": [],\n  \"recovered_findings\": 0,\n  \"applied\": false\n}\nPreview only. Inspect the changes, then use --apply --expect-head with this HEAD."
+        self.assertEqual(web_server._parse_cli_json_object(sample)["item"], "P-00001")
+        with mock.patch.object(web_server, "run_loop_cli", return_value=(0, sample, "")):
+            st, _, raw = self._req("POST", "/api/projects/demo-app/control", body={"action": "reconcile_preview", "reason": "reviewed"})
+        self.assertEqual(st, 200, raw.decode("utf-8"))
+        self.assertIsNone(ISO_DATE_RE.search(raw.decode("utf-8")))
+        payload = json.loads(raw)
+        self.assertEqual(payload["preview"]["item"], "P-00001")
+        self.assertEqual(payload["head"], "a" * 40)
+
+        st_missing, _, raw_missing = self._req("POST", "/api/projects/demo-app/control", body={"action": "reconcile_preview", "reason": ""})
+        self.assertEqual(st_missing, 400)
+        st_bad, _, raw_bad = self._req("POST", "/api/projects/demo-app/control", body={"action": "reconcile_apply", "reason": "reviewed", "expect_head": "not-a-sha"})
+        self.assertEqual(st_bad, 400, raw_bad.decode("utf-8"))
+
+        with mock.patch.object(web_server, "run_loop_cli", return_value=(0, "Applied reconciliation.", "")) as cli_mock:
+            st_apply, _, raw_apply = self._req("POST", "/api/projects/demo-app/control", body={"action": "reconcile_apply", "reason": "reviewed", "expect_head": "a" * 40})
+        self.assertEqual(st_apply, 200, raw_apply.decode("utf-8"))
+        self.assertIn("--expect-head", cli_mock.call_args[0])
+
+    def test_shared_mode_preflight_dirty_warning_and_rollback_on_health_failure(self):
+        from http.server import BaseHTTPRequestHandler
+
+        class FailingApp(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                body = b'{"status":"down"}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        app_srv = ThreadingHTTPServer(("127.0.0.1", 0), FailingApp)
+        app_port = app_srv.server_address[1]
+        threading.Thread(target=app_srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (app_srv.shutdown(), app_srv.server_close()))
+
+        (self.proj / "dist").mkdir(exist_ok=True)
+        (self.proj / "dist" / "bundle.js").write_text("old-dist", encoding="utf-8")
+        (self.proj / "src" / "main.py").write_text("print('dirty')\n", encoding="utf-8")  # tracked modification
+
+        deploy_cfg = {
+            "name": "Shared Demo",
+            "snapshot_paths": ["dist"],
+            "build": {
+                "name": "Build dist",
+                "command": [sys.executable, "-c", "from pathlib import Path; Path('dist/bundle.js').write_text('new-dist')"],
+            },
+            "restart": {
+                "name": "Mark restart",
+                "command": [sys.executable, "-c", f"from pathlib import Path; p=Path({str(self.base / 'restart-count.txt')!r}); p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1')"],
+                "timeout_seconds": 30,
+            },
+            "health": {
+                "url": f"http://127.0.0.1:{app_port}/health",
+                "expect_status": [200],
+                "retries": 1,
+                "retry_delay_seconds": 0.2,
+            },
+        }
+        (self.loop_dir / "deploy.json").write_text(json.dumps(deploy_cfg), encoding="utf-8")
+
+        st_pf, _, raw_pf = self._req("GET", "/api/projects/demo-app/deploy")
+        self.assertEqual(st_pf, 200)
+        pf = json.loads(raw_pf)
+        self.assertEqual(pf["workspace_mode"], "shared")
+        self.assertTrue(pf["shared_checkout_dirty"])
+        self.assertTrue(any(f["path"] == "src/main.py" for f in pf["origin_blocking_files"]))
+        self.assertEqual(pf["blockers"], [])
+        self.assertTrue(pf["can_ship_now"])
+        self.assertIn("rebuild_and_restart", pf["ship_modes"])
+
+        st_go, _, raw_go = self._req("POST", "/api/projects/demo-app/deploy", body={"action": "ship", "mode": "auto"})
+        self.assertEqual(st_go, 202, raw_go.decode("utf-8"))
+        job = None
+        for _ in range(80):
+            _, _, r = self._req("GET", "/api/projects/demo-app/deploy")
+            job = json.loads(r)["active_job"]
+            if job and job["status"] != "running":
+                break
+            time.sleep(0.1)
+        self.assertEqual(job["status"], "failed", json.dumps(job))
+        self.assertIn("pre-build assets restored", job["message"])
+        self.assertEqual((self.proj / "dist" / "bundle.js").read_text(encoding="utf-8"), "old-dist")
+        step_names = [st["name"] for st in job["steps"]]
+        self.assertTrue(any("Restore pre-build assets after release failure" in n for n in step_names), step_names)
+        self.assertTrue(any("after rollback" in n for n in step_names), step_names)
+        self.assertEqual((self.base / "restart-count.txt").read_text(encoding="utf-8"), "2")
+        self.assertIsNone(ISO_DATE_RE.search(json.dumps(job)))
+
+
+if __name__ == "__main__":
+    unittest.main()

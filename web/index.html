@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="build" content="__BUILD_STAMP__">
+  <title>SteadyLoop Cockpit</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img src="/icon.svg" alt="" width="28" height="28" class="brand-icon">
+        <div class="brand-text">
+          <span class="brand-name">SteadyLoop</span>
+          <span class="brand-ver" id="master-version">v...</span>
+        </div>
+      </div>
+
+      <nav class="project-nav" aria-label="SteadyLoop projects">
+        <div class="project-tabs" id="project-tabs" role="tablist"></div>
+        <label class="sr-only" for="project-select">Select project</label>
+        <select class="project-select" id="project-select"></select>
+      </nav>
+
+      <div class="topbar-actions">
+        <span class="sync-meta" id="sync-meta" aria-live="polite">Loading...</span>
+        <button type="button" class="btn btn-ghost" id="btn-refresh">Refresh</button>
+        <button type="button" class="btn btn-ghost" id="btn-install-repo">Install repo</button>
+        <button type="button" class="btn btn-ghost" id="btn-add-item">Queue item</button>
+        <button type="button" class="btn btn-ghost" id="btn-theme" aria-label="Switch color theme">Light</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="container">
+    <div id="global-alert" class="alert-strip" role="status" aria-live="polite" hidden></div>
+
+    <div id="loading-view" class="state-box">
+      <p class="state-title">Reading SteadyLoop projects...</p>
+      <p class="state-desc">Scanning installed loop copies and read-only checkpoints.</p>
+    </div>
+
+    <div id="empty-view" class="state-box" hidden>
+      <p class="state-title">No SteadyLoop installations found</p>
+      <p class="state-desc">Install SteadyLoop into a project with run.py install PROJECT, then refresh this page.</p>
+    </div>
+
+    <div id="error-view" class="state-box state-error" hidden>
+      <p class="state-title">Could not load loop state</p>
+      <p class="state-desc" id="error-view-detail"></p>
+      <button type="button" class="btn btn-primary" id="btn-retry-load">Try again</button>
+    </div>
+
+    <div id="cockpit" class="cockpit" hidden>
+      <section class="banner-halt" id="halt-banner" hidden aria-label="Controller halted">
+        <div class="banner-body">
+          <p class="banner-heading">Controller halted</p>
+          <p class="banner-detail" id="halt-detail"></p>
+        </div>
+        <form class="halt-form" id="halt-form">
+          <label class="sr-only" for="halt-reason">Reason for clearing blocker</label>
+          <input type="text" id="halt-reason" class="input" placeholder="Concrete reason or fix verified before retrying" autocomplete="off">
+          <div class="halt-buttons">
+            <button type="submit" class="btn btn-primary" data-mode="retry-start">Clear and resume</button>
+            <button type="button" class="btn btn-secondary" id="btn-retry-only">Clear only</button>
+            <button type="button" class="btn btn-secondary" id="btn-preview-reconcile" hidden>Preview reconcile</button>
+            <button type="button" class="btn btn-danger-outline" id="btn-abandon">Abandon checkpoint</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="banner-info" id="transition-banner" hidden aria-live="polite"></section>
+
+      <div class="workspace-grid">
+        <div class="col-primary">
+          <section class="panel live-panel" aria-labelledby="project-heading">
+            <div class="live-head">
+              <div class="live-title-group">
+                <h1 id="project-heading" class="project-title">Project</h1>
+                <div class="live-submeta" id="project-submeta"></div>
+              </div>
+              <div class="control-bar" id="control-bar" aria-label="Loop controls"></div>
+            </div>
+
+            <div class="now-card" id="now-card"></div>
+
+            <div class="stats-strip" id="stats-strip" aria-label="Loop counts"></div>
+          </section>
+
+          <section class="panel work-panel" aria-label="Work queue, ledger, and logs">
+            <div class="tab-bar-wrap" id="tab-bar-wrap">
+              <div class="tab-bar" role="tablist" aria-label="Project views" id="work-tabs">
+                <button type="button" role="tab" class="tab-btn" data-tab="queue" aria-selected="true">Queue</button>
+                <button type="button" role="tab" class="tab-btn" data-tab="ledger" aria-selected="false">Done ledger</button>
+                <button type="button" role="tab" class="tab-btn" data-tab="dispositions" aria-selected="false">Blocked &amp; dismissed</button>
+                <button type="button" role="tab" class="tab-btn" data-tab="logs" aria-selected="false">Live logs</button>
+                <button type="button" role="tab" class="tab-btn" data-tab="metrics" aria-selected="false">Coverage &amp; metrics</button>
+                <button type="button" role="tab" class="tab-btn" data-tab="events" aria-selected="false">Events</button>
+              </div>
+            </div>
+
+            <div class="tab-body" id="tab-content"></div>
+          </section>
+        </div>
+
+        <aside class="col-rail" aria-label="Git, worktree, and commits">
+          <section class="panel git-panel" aria-labelledby="git-heading">
+            <div class="panel-head">
+              <h2 id="git-heading" class="panel-title">Git &amp; worktree</h2>
+              <span class="mono-tag" id="git-mode-tag"></span>
+            </div>
+            <div id="git-summary"></div>
+            <div id="worktree-actions" class="wt-actions"></div>
+            <div id="git-status-block" class="git-status-block"></div>
+          </section>
+
+          <section class="panel commits-panel" aria-labelledby="commits-heading">
+            <div class="panel-head">
+              <h2 id="commits-heading" class="panel-title">Recent commits</h2>
+              <span class="muted-meta" id="commits-meta"></span>
+            </div>
+            <div class="commits-toolbar">
+              <label class="sr-only" for="commits-search">Search commits</label>
+              <input type="search" id="commits-search" class="input input-sm" placeholder="Filter commits..." autocomplete="off">
+            </div>
+            <div id="commits-list" class="commits-list"></div>
+            <div id="commits-pager" class="pager-bar pager-compact"></div>
+          </section>
+
+          <section class="panel config-panel" aria-labelledby="config-heading">
+            <div class="panel-head">
+              <h2 id="config-heading" class="panel-title">Loop configuration</h2>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-run-doctor">Run doctor</button>
+            </div>
+            <div id="config-summary"></div>
+          </section>
+        </aside>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span id="footer-build">SteadyLoop Cockpit</span>
+      <span id="footer-clock"></span>
+    </div>
+  </footer>
+
+  <div class="drawer-backdrop" id="drawer-backdrop" hidden>
+    <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" id="drawer-panel" tabindex="-1">
+      <div class="drawer-head">
+        <div class="drawer-title-wrap">
+          <h2 id="drawer-title" class="drawer-title">Details</h2>
+          <p id="drawer-subtitle" class="drawer-subtitle"></p>
+        </div>
+        <button type="button" class="btn btn-ghost" id="btn-close-drawer" aria-label="Close drawer">Close</button>
+      </div>
+      <div id="drawer-alert" class="alert-strip" role="alert" hidden></div>
+      <div class="drawer-body" id="drawer-body"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="add-modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="add-modal-title" id="add-modal-panel">
+      <div class="drawer-head">
+        <h2 id="add-modal-title" class="drawer-title">Queue problem or idea</h2>
+        <button type="button" class="btn btn-ghost" id="btn-close-add" aria-label="Close dialog">Close</button>
+      </div>
+      <form id="add-item-form" class="modal-body">
+        <div class="form-row-2">
+          <div class="field">
+            <label for="add-kind">Kind</label>
+            <select id="add-kind" class="input" name="kind">
+              <option value="problem">Problem (bug / defect)</option>
+              <option value="idea">Idea (improvement / QOL)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="add-priority">Priority</label>
+            <select id="add-priority" class="input" name="priority">
+              <option value="p0">p0 (urgent)</option>
+              <option value="p1" selected>p1 (high)</option>
+              <option value="p2">p2 (normal)</option>
+              <option value="p3">p3 (low)</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="add-title">Title</label>
+          <input type="text" id="add-title" name="title" class="input" required placeholder="Short concrete statement of the defect or QOL fix">
+        </div>
+        <div class="field">
+          <label for="add-area">Scoped path (area)</label>
+          <input type="text" id="add-area" name="area" class="input mono" required placeholder="src/path/to/file.ts">
+        </div>
+        <div class="field">
+          <label for="add-evidence">Evidence</label>
+          <textarea id="add-evidence" name="evidence" class="input textarea" rows="3" required placeholder="Observed behavior, file/line, or reproduction steps"></textarea>
+        </div>
+        <div class="field">
+          <label for="add-acceptance">Observable acceptance criteria</label>
+          <textarea id="add-acceptance" name="acceptance" class="input textarea" rows="3" required placeholder="Exact verifiable behavior and test expectation"></textarea>
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label for="add-impact">Impact</label>
+            <select id="add-impact" class="input" name="impact">
+              <option value="high">high</option>
+              <option value="medium" selected>medium</option>
+              <option value="low">low</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="add-effort">Effort</label>
+            <select id="add-effort" class="input" name="effort">
+              <option value="small">small</option>
+              <option value="medium" selected>medium</option>
+              <option value="large">large</option>
+            </select>
+          </div>
+        </div>
+        <p class="form-error" id="add-form-error" hidden></p>
+        <div class="form-actions">
+          <button type="button" class="btn btn-ghost" id="btn-cancel-add">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-add">Add to queue</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-backdrop install-backdrop" id="install-modal-backdrop" hidden>
+    <div class="modal modal-install" role="dialog" aria-modal="true" aria-labelledby="install-modal-title" id="install-modal-panel">
+      <div class="drawer-head">
+        <div class="drawer-title-wrap">
+          <h2 id="install-modal-title" class="drawer-title">Install SteadyLoop into a repo</h2>
+          <p class="drawer-subtitle">Copies the sealed template, configures scope and checks, and runs doctor.</p>
+        </div>
+        <button type="button" class="btn btn-ghost" id="btn-close-install" aria-label="Close dialog">Close</button>
+      </div>
+      <form id="install-form" class="modal-body">
+        <div class="install-grid">
+          <div class="field">
+            <label for="install-repo-select">Repository</label>
+            <select id="install-repo-select" class="input">
+              <option value="">Loading repos...</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="install-project-path">Custom path (inside ~)</label>
+            <input type="text" id="install-project-path" class="input mono" placeholder="code/my-repo" autocomplete="off">
+          </div>
+        </div>
+        <p class="muted-meta" id="install-repo-note"></p>
+        <div class="install-grid">
+          <div class="field">
+            <label for="install-directory">Install directory</label>
+            <input type="text" id="install-directory" class="input mono" value="loop" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="install-profile">Worker profile</label>
+            <select id="install-profile" class="input"></select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="install-scope">Scope paths (comma separated, relative)</label>
+          <input type="text" id="install-scope" class="input mono" placeholder="src, tests" autocomplete="off">
+        </div>
+        <div class="field">
+          <span class="field-label" id="install-checks-label">Verification checks</span>
+          <div id="install-checks" class="install-checks" aria-labelledby="install-checks-label"></div>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-add-check">+ Add check</button>
+        </div>
+        <div class="field">
+          <label for="install-goal">Goal</label>
+          <textarea id="install-goal" class="input textarea" rows="3" placeholder="Concrete outcome, acceptance criteria, and constraints"></textarea>
+        </div>
+        <div class="install-flags">
+          <label class="check-line"><input type="checkbox" id="install-isolated"> Isolated worktree</label>
+          <label class="check-line"><input type="checkbox" id="install-exclude"> Add to .git/info/exclude</label>
+        </div>
+        <details class="install-advanced" id="install-agent-details">
+          <summary>Optional provider / model override</summary>
+          <div class="form-row-2">
+            <div class="field">
+              <label for="install-provider">Provider</label>
+              <input type="text" id="install-provider" class="input mono" placeholder="Inherit profile" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="install-model">Model</label>
+              <input type="text" id="install-model" class="input mono" placeholder="Inherit profile" autocomplete="off">
+            </div>
+          </div>
+          <div class="form-row-2">
+            <div class="field">
+              <label for="install-reasoning">Reasoning</label>
+              <input type="text" id="install-reasoning" class="input mono" placeholder="Inherit profile" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="install-max-turns">Max turns</label>
+              <input type="number" id="install-max-turns" class="input" min="1" placeholder="Default" autocomplete="off">
+            </div>
+          </div>
+        </details>
+        <div class="install-service" id="install-service-block" hidden>
+          <label class="check-line"><input type="checkbox" id="install-deploy-toggle"> Write starter loop/deploy.json</label>
+          <p class="muted-meta" id="install-service-detail"></p>
+        </div>
+        <p class="form-error" id="install-form-error" hidden></p>
+        <div class="form-actions">
+          <button type="button" class="btn btn-ghost" id="btn-cancel-install">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-install">Install repo</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

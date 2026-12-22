@@ -1,0 +1,39 @@
+{
+  "root": "..",
+  "scope": [],
+  "agent": {
+    "driver": "hermes",
+    "timeout_seconds": 1800,
+    "inactivity_timeout_seconds": 900
+  },
+  "phase_agents": {},
+  "checks": [],
+  "fast_checks": [],
+  "commit_on_pass": true,
+  "fail_fast_checks": true,
+  "repeat_failure_limit": 3,
+  "max_attempts": 5,
+  "clean_slate_after_attempt": 2,
+  "report_repair_attempts": 2,
+  "transient_retry_limit": 3,
+  "transient_backoff_seconds": 30,
+  "quarantine_policy": "auto",
+  "assess_mode": "smart",
+  "discovery_round": {
+    "problems": 1,
+    "ideas": 1
+  },
+  "ideation": {
+    "enabled": true,
+    "max_open_ideas": 8,
+    "min_impact": "medium"
+  },
+  "idle_seconds": 300,
+  "recent_completed": 20,
+  "retained_logs": 24,
+  "log_tail_bytes": 65536,
+  "excluded_names": [
+    ".git", ".runtime", "node_modules", ".venv", "venv", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".cache", "drive", "dist", "build"
+  ]
+}
