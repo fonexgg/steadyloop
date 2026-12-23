@@ -203,6 +203,7 @@ Environment variables:
 | `STEADYLOOP_SCAN_ROOTS` | Colon-separated directories scanned for installed projects |
 | `STEADYLOOP_SERVICES_JSON` | Optional path to a `services.json` mapping projects to live systemd or Docker services |
 | `STEADYLOOP_DEEPSEEK_GUARD_STATE` | Optional path to the DeepSeek peak-guard JSON state; defaults to `~/.local/state/steadyloop-web/deepseek-guard.json` |
+| `STEADYLOOP_UPDATE_STATE` | Optional path to the master update-check state JSON; defaults to `~/.local/state/steadyloop-web/update-state.json` |
 
 Example user unit, `~/.config/systemd/user/steadyloop-web.service`:
 
@@ -234,6 +235,12 @@ systemctl --user enable --now steadyloop-web.service
 You can also install SteadyLoop into new repositories directly from the Cockpit
 using the `Install repo` button (which configures scope, checks, goal, optional
 worktree, `.git/info/exclude`, worker pins, and optional starter `deploy.json`).
+
+The second header row shows the master release status next to the project tabs.
+When a newer GitHub Release exists, the Update button checks out that release
+tag, re-seals the master, and restarts the Cockpit service; it refuses while any
+project controller is active or the master working tree has uncommitted changes.
+Project copies still upgrade through the per-project Upgrade action.
 
 ## Configuration and deploy reference
 

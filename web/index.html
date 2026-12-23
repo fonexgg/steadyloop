@@ -12,7 +12,7 @@
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
   <header class="topbar">
-    <div class="topbar-inner">
+    <div class="topbar-inner topbar-main">
       <div class="brand">
         <img src="/icon.svg" alt="" width="28" height="28" class="brand-icon">
         <div class="brand-text">
@@ -20,12 +20,6 @@
           <span class="brand-ver" id="master-version">v...</span>
         </div>
       </div>
-
-      <nav class="project-nav" aria-label="SteadyLoop projects">
-        <div class="project-tabs" id="project-tabs" role="tablist"></div>
-        <label class="sr-only" for="project-select">Select project</label>
-        <select class="project-select" id="project-select"></select>
-      </nav>
 
       <div class="topbar-actions">
         <span class="sync-meta" id="sync-meta" aria-live="polite">Loading...</span>
@@ -35,6 +29,15 @@
         <button type="button" class="btn btn-ghost" id="btn-deepseek" aria-pressed="true">DeepSeek check</button>
         <button type="button" class="btn btn-ghost" id="btn-theme" aria-label="Switch color theme">Light</button>
       </div>
+    </div>
+
+    <div class="topbar-inner topbar-sub">
+      <nav class="project-nav" aria-label="SteadyLoop projects">
+        <div class="project-tabs" id="project-tabs" role="tablist"></div>
+        <label class="sr-only" for="project-select">Select project</label>
+        <select class="project-select" id="project-select"></select>
+      </nav>
+      <div class="update-area" id="update-area" aria-live="polite"></div>
     </div>
   </header>
 

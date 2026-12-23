@@ -33,6 +33,13 @@ const state = {
   deepseek: null,
   deepseekLabel: "",
   deepseekBusy: false,
+  update: null,
+  updateSig: "",
+  updateBusy: false,
+  updateApplying: null,
+  updateNotice: "",
+  healthPollActive: false,
+  healthPollToken: 0,
   drawerMode: null, // "item" | "commit" | "deploy" | "reconcile" | "doctor" | null
   lastTriggerEl: null,
   // Per-view paginated query state & cached server responses
@@ -308,6 +315,170 @@ async function toggleDeepSeekGuard() {
   }
 }
 
+function parseSemverJs(text) {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(String(text || "").trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function semverGte(a, b) {
+  const pa = parseSemverJs(a);
+  const pb = parseSemverJs(b);
+  if (!pa || !pb) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] > pb[i]) return true;
+    if (pa[i] < pb[i]) return false;
+  }
+  return true;
+}
+
+function renderUpdate() {
+  const box = $("update-area");
+  if (!box) return;
+  const u = state.update;
+  const sig = stableSig({
+    u,
+    applying: state.updateApplying,
+    busy: state.updateBusy,
+    notice: state.updateNotice,
+  });
+  if (sig === state.updateSig) return;
+  state.updateSig = sig;
+  box.innerHTML = "";
+
+  const addText = (text, cls = "update-text", title = "") => {
+    const span = document.createElement("span");
+    span.className = cls;
+    span.textContent = text;
+    if (title) span.title = title;
+    box.appendChild(span);
+  };
+  const addButton = (label, cls, action, { disabled = false, title = "" } = {}) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `btn ${cls}`;
+    btn.textContent = label;
+    btn.dataset.updateAction = action;
+    btn.disabled = disabled;
+    if (title) btn.title = title;
+    box.appendChild(btn);
+  };
+
+  const job = u && u.job ? u.job : null;
+  const activeTarget = state.updateApplying || (job && ["applying", "restarting"].includes(job.state) ? job.target : null);
+  if (activeTarget) {
+    const verb = state.updateApplying || (job && job.state === "restarting") ? "restarting" : "applying";
+    addText(`Updating to v${activeTarget} — ${verb}…`);
+    addButton(`Updating to v${activeTarget}…`, "btn-primary btn-sm", "apply", { disabled: true });
+    return;
+  }
+  if (state.updateNotice) {
+    addText(state.updateNotice, "update-text update-error");
+  }
+  if (state.updateBusy || (u && u.state === "checking")) {
+    addText("Checking for updates…");
+    return;
+  }
+  if (!u) {
+    addText("Update check pending");
+    return;
+  }
+  if (u.update_available && u.latest_version) {
+    const title = u.blocked_reason || u.release_title || `Update SteadyLoop master to v${u.latest_version}`;
+    addButton(`Update to v${u.latest_version}`, "btn-primary btn-sm", "apply", { title });
+    addText(`SteadyLoop v${u.current_version} → v${u.latest_version}`, "update-text", u.error || "");
+    return;
+  }
+  if (u.latest_version && parseSemverJs(u.latest_version) && parseSemverJs(u.current_version)) {
+    const checked = u.checked_ms ? ` · checked ${formatFinnish(u.checked_ms)}` : "";
+    addText(`SteadyLoop up to date${checked}`, "update-text", u.error || u.release_title || "");
+    addButton("Check now", "btn-ghost btn-sm", "check", { title: u.release_url || "Check GitHub Releases now" });
+    return;
+  }
+  if (u.error) {
+    addText("Update check failed", "update-text", u.error);
+  } else {
+    addText("Update check pending");
+  }
+  addButton("Check now", "btn-ghost btn-sm", "check", { title: u.error || "Check GitHub Releases now" });
+}
+
+async function pollUpdateRestart(target) {
+  if (state.healthPollActive) return;
+  state.healthPollActive = true;
+  const token = ++state.healthPollToken;
+  const deadline = Date.now() + 60000;
+  try {
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (token !== state.healthPollToken) return;
+      let health = null;
+      try {
+        health = await apiFetch("/api/health", { timeoutMs: 2000 });
+      } catch {
+        health = null;
+      }
+      if (health && parseSemverJs(health.version) && semverGte(health.version, target)) {
+        window.location.reload();
+        return;
+      }
+    }
+    if (token !== state.healthPollToken) return;
+    state.updateApplying = null;
+    state.updateNotice = `Update to v${target} did not restart the Cockpit in time`;
+    showAlert("error", state.updateNotice);
+    renderUpdate();
+    refreshAll();
+  } finally {
+    if (token === state.healthPollToken) state.healthPollActive = false;
+  }
+}
+
+async function checkUpdatesNow() {
+  if (state.updateBusy) return;
+  state.updateBusy = true;
+  state.updateNotice = "";
+  renderUpdate();
+  try {
+    const res = await apiFetch("/api/update/check", {
+      method: "POST",
+      body: JSON.stringify({ force: true }),
+      timeoutMs: 15000,
+    });
+    state.update = res;
+  } catch (err) {
+    state.updateNotice = err.message;
+  } finally {
+    state.updateBusy = false;
+    renderUpdate();
+  }
+}
+
+async function applyMasterUpdate() {
+  const u = state.update;
+  if (!u || !u.update_available || !u.latest_version || state.updateBusy) return;
+  const target = u.latest_version;
+  state.updateBusy = true;
+  state.updateNotice = "";
+  renderUpdate();
+  try {
+    await apiFetch("/api/update/apply", {
+      method: "POST",
+      body: JSON.stringify({ version: target }),
+      timeoutMs: 45000,
+    });
+    state.updateBusy = false;
+    state.updateApplying = target;
+    renderUpdate();
+    pollUpdateRestart(target);
+  } catch (err) {
+    state.updateBusy = false;
+    state.updateNotice = err.message;
+    showAlert("error", err.message);
+    renderUpdate();
+  }
+}
+
 function resetViewsForProject() {
   state.renderedTabKey = "";
   state.deploy = null;
@@ -341,14 +512,15 @@ function renderProjectNav() {
     btn.className = "proj-tab";
     btn.setAttribute("aria-selected", selected ? "true" : "false");
     const doneTotal = proj.problems_done + proj.ideas_done;
-    btn.innerHTML = `<span class="dot dot-${esc(proj.run_state)}" aria-hidden="true"></span><span>${esc(proj.name)}</span><span class="proj-tab-count">${doneTotal}</span>`;
-    btn.title = `${proj.name}: ${runStateLabel(proj.run_state)} (v${proj.version})`;
+    const behind = proj.outdated ? `behind master v${proj.master_version}` : "";
+    btn.innerHTML = `<span class="dot dot-${esc(proj.run_state)}" aria-hidden="true"></span><span>${esc(proj.name)}</span>${proj.outdated ? `<span class="proj-tab-behind" title="${esc(behind)}">behind</span>` : ""}<span class="proj-tab-count">${doneTotal}</span>`;
+    btn.title = `${proj.name}: ${runStateLabel(proj.run_state)} (v${proj.version})${proj.outdated ? ` — ${behind}` : ""}`;
     btn.addEventListener("click", () => selectProject(proj.id));
     tabs.appendChild(btn);
 
     const opt = document.createElement("option");
     opt.value = proj.id;
-    opt.textContent = `${proj.name} (${runStateLabel(proj.run_state)}, ${doneTotal} done)`;
+    opt.textContent = `${proj.name}${proj.outdated ? " (behind)" : ""} (${runStateLabel(proj.run_state)}, ${doneTotal} done)`;
     opt.selected = selected;
     select.appendChild(opt);
   }
@@ -2639,16 +2811,37 @@ async function refreshAll() {
   if (state.pollInFlight) return;
   state.pollInFlight = true;
   try {
-    const [list, deepseek] = await Promise.all([
+    const [list, deepseek, update] = await Promise.all([
       apiFetch("/api/projects"),
       apiFetch("/api/deepseek/peak").catch(() => null),
+      apiFetch("/api/update/status").catch(() => null),
     ]);
     state.masterVersion = list.master_version || "";
     state.projects = list.projects || [];
     if (deepseek && typeof deepseek.now_ms === "number") {
       state.deepseek = { ...deepseek, fetchedAtMs: Date.now() };
     }
+    if (update) {
+      state.update = update;
+      const job = update.job;
+      if (state.updateApplying) {
+        if (job && job.state === "done" && job.target === state.updateApplying) {
+          window.location.reload();
+          return;
+        }
+        if (job && job.state === "failed" && job.target === state.updateApplying) {
+          state.updateApplying = null;
+          state.updateNotice = job.error || `Update to v${job.target} failed`;
+          showAlert("error", state.updateNotice);
+        }
+      }
+      if (!state.updateApplying && job && ["applying", "restarting"].includes(job.state)) {
+        state.updateApplying = job.target;
+        if (job.state === "restarting") pollUpdateRestart(job.target);
+      }
+    }
     renderDeepSeek();
+    renderUpdate();
     $("master-version").textContent = `v${state.masterVersion}`;
 
     if (!state.projects.length) {
@@ -2744,6 +2937,12 @@ function init() {
   $("btn-run-doctor").addEventListener("click", (ev) => runDoctor(ev.currentTarget));
   $("btn-preview-reconcile").addEventListener("click", (ev) => openReconcilePreview(ev.currentTarget));
   $("project-select").addEventListener("change", (ev) => selectProject(ev.target.value));
+  $("update-area").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-update-action]");
+    if (!btn || btn.disabled) return;
+    if (btn.dataset.updateAction === "check") checkUpdatesNow();
+    else if (btn.dataset.updateAction === "apply") applyMasterUpdate();
+  });
 
   const onCommitSearch = debounce(async () => {
     state.views.commits.q = $("commits-search").value;
@@ -2948,6 +3147,7 @@ function init() {
     }
   });
 
+  renderUpdate();
   refreshAll();
   startPolling();
 }

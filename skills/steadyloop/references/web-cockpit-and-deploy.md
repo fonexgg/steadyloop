@@ -233,3 +233,40 @@ projects off-peak only. `GET /api/deepseek/peak` returns `now_ms`, `peak`,
   paused markers, so re-enabling resumes them on the next off-peak tick.
 - The guard never edits `.runtime` files or project state; it only calls the CLI
   verbs and lets `run.py start` clear any leftover stop request.
+
+## Master release update check
+
+The Cockpit header is two rows: brand/version plus the sync meta and action
+buttons on the first, project tabs plus the update area on the second (the
+project dropdown on phones). Project tabs mark copies that are behind master so
+the existing per-project Upgrade stays visible. The update area compares
+`VERSION` with the latest GitHub Release tag (numeric semantic comparison,
+prereleases ignored) and never auto-applies.
+
+- `GET /api/update/status` returns the cached payload: `current_version`,
+  `latest_version`, `update_available`, `release_url`, `release_title`,
+  `published_ms`, `checked_ms`, `error`, `checking`, `state` (`idle`,
+  `checking`, `applying`, `restarting`), `job`, `blocked_reason` and
+  `active_projects`. It never calls GitHub while fresh and kicks a background
+  refresh when older than 6 hours.
+- `POST /api/update/check` forces a refresh (minimum 30 s between checks unless
+  `force` is true). Requests use `User-Agent: SteadyLoop/<version>`, `Accept:
+  application/vnd.github+json`, a 5 s timeout and ETag/If-None-Match; `git
+  ls-remote --tags origin` is the fallback when the API is unreachable. Failures
+  keep the last good release and expose the error text. State is cached in
+  `~/.local/state/steadyloop-web/update-state.json` (directory 0700, file 0600),
+  override with `STEADYLOOP_UPDATE_STATE`.
+- `POST /api/update/apply` with `{"version": "x.y.z"}` returns 202 and applies
+  only for the cached latest release, with no active project controllers, a
+  clean git work tree at its repository root, and an origin remote, and while no
+  other job is running; otherwise 409 with `blocked_reason` / `error` (invalid
+  version is 400). The worker fetches origin tags, checks out the exact release
+  tag detached, verifies the tag's `.template-lock.json`, re-seals with
+  `install.seal`, confirms `run.py version --json` matches the target with no
+  modified files, then restarts `systemctl --user restart
+  steadyloop-web.service` detached. A pre-restart failure checks out the recorded
+  previous HEAD, re-seals, and marks the job failed. Startup reconciliation marks
+  a `restarting` job done when `VERSION` equals the target and failed otherwise.
+- The frontend polls `/api/health` every 1.5 s for up to 60 s after applying and
+  reloads once the reported version reaches the target; otherwise it shows an
+  error with retry via `Check now`. Project copies are not upgraded automatically.

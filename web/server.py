@@ -20,6 +20,8 @@ import sys
 import threading
 import time
 import traceback
+from urllib import error as urllib_error
+from urllib import request as urllib_request
 from urllib.parse import parse_qs, unquote, urlparse
 
 
@@ -31,6 +33,7 @@ if str(MASTER_DIR) not in sys.path:
     sys.path.insert(0, str(MASTER_DIR))
 
 import deploy as deploy_engine  # noqa: E402
+import install as distribution  # noqa: E402
 import sqlite_backup as sqlite_backup_mod  # noqa: E402
 
 DEFAULT_HOST = "0.0.0.0"
@@ -2188,6 +2191,552 @@ def start_deepseek_guard_thread():
     return thread
 
 
+# Master update check: compares the local master VERSION with the latest GitHub
+# Release tag. State is cached in the user state dir; the browser poll only reads it.
+UPDATE_STATE_ENV = "STEADYLOOP_UPDATE_STATE"
+UPDATE_API_URL = "https://api.github.com/repos/fonexgg/steadyloop/releases/latest"
+UPDATE_RELEASE_URL = "https://github.com/fonexgg/steadyloop/releases/tag/"
+UPDATE_RESTART_UNIT = "steadyloop-web.service"
+UPDATE_CHECK_TTL_MS = 6 * 3_600_000
+UPDATE_CHECK_MIN_INTERVAL_MS = 30_000
+SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+_UPDATE_LOCK = threading.Lock()
+_UPDATE_CHECKING = {"active": False}
+_UPDATE_RECONCILED = {"done": False}
+
+
+def parse_semver(text):
+    if not isinstance(text, str):
+        return None
+    match = SEMVER_RE.match(text.strip())
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def format_semver(parts):
+    return f"{parts[0]}.{parts[1]}.{parts[2]}"
+
+
+def update_available_for(current, latest):
+    cur = parse_semver(current)
+    lat = parse_semver(latest)
+    if cur is None or lat is None:
+        return False
+    return lat > cur
+
+
+def update_state_path():
+    override = os.environ.get(UPDATE_STATE_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".local" / "state" / "steadyloop-web" / "update-state.json"
+
+
+def _clean_update_job(raw):
+    if not isinstance(raw, dict):
+        return None
+    state = raw.get("state")
+    target = parse_semver(raw.get("target")) if isinstance(raw.get("target"), str) else None
+    if state not in {"applying", "restarting", "done", "failed"} or target is None:
+        return None
+    return {
+        "state": state,
+        "target": format_semver(target),
+        "prev_head": raw.get("prev_head") if isinstance(raw.get("prev_head"), str) else "",
+        "started_ms": int(raw["started_ms"]) if isinstance(raw.get("started_ms"), (int, float)) and not isinstance(raw.get("started_ms"), bool) else None,
+        "finished_ms": int(raw["finished_ms"]) if isinstance(raw.get("finished_ms"), (int, float)) and not isinstance(raw.get("finished_ms"), bool) else None,
+        "error": raw.get("error") if isinstance(raw.get("error"), str) else None,
+        "success": raw.get("success") if isinstance(raw.get("success"), bool) else None,
+    }
+
+
+def default_update_state():
+    return {
+        "etag": None,
+        "checked_ms": None,
+        "latest_version": None,
+        "release_url": "",
+        "release_title": "",
+        "published_ms": None,
+        "last_error": None,
+        "job": None,
+    }
+
+
+def read_update_state():
+    state = default_update_state()
+    try:
+        raw = json.loads(update_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return state
+    if not isinstance(raw, dict):
+        return state
+    if isinstance(raw.get("etag"), str):
+        state["etag"] = raw["etag"]
+    for key in ("checked_ms", "published_ms"):
+        value = raw.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            state[key] = int(value)
+    for key in ("release_url", "release_title"):
+        if isinstance(raw.get(key), str):
+            state[key] = raw[key]
+    if isinstance(raw.get("latest_version"), str) and parse_semver(raw["latest_version"]) is not None:
+        state["latest_version"] = format_semver(parse_semver(raw["latest_version"]))
+    if isinstance(raw.get("last_error"), str):
+        state["last_error"] = raw["last_error"]
+    state["job"] = _clean_update_job(raw.get("job"))
+    return state
+
+
+def write_update_state(state):
+    path = update_state_path()
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+    except OSError:
+        pass
+    payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    tmp = path.with_name(f".{path.name}-{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def github_get_release(url=None, headers=None, timeout=5):
+    """Fetch the GitHub release endpoint; returns (status, headers, body bytes)."""
+    request = urllib_request.Request(url or UPDATE_API_URL, headers=headers or {})
+    try:
+        with urllib_request.urlopen(request, timeout=timeout) as response:
+            return response.status, {k: v for k, v in response.headers.items()}, response.read()
+    except urllib_error.HTTPError as exc:
+        body = exc.read() if exc.fp is not None else b""
+        resp_headers = {k: v for k, v in exc.headers.items()} if exc.headers else {}
+        return exc.code, resp_headers, body
+    except (urllib_error.URLError, OSError, TimeoutError) as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def _parse_github_date(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
+def _git_ls_remote_latest_tags():
+    rc, out, _err = run_git(MASTER_DIR, "ls-remote", "--tags", "origin", timeout=8)
+    if rc != 0:
+        return []
+    versions = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not parts[1].startswith("refs/tags/"):
+            continue
+        name = parts[1][len("refs/tags/"):]
+        if name.endswith("^{}"):
+            continue
+        version = parse_semver(name)
+        if version is not None and version not in versions:
+            versions.append(version)
+    return sorted(versions)
+
+
+def _fetch_update_state(state, now):
+    updated = copy.deepcopy(state)
+    updated["checked_ms"] = now
+    headers = {
+        "User-Agent": f"SteadyLoop/{master_version()}",
+        "Accept": "application/vnd.github+json",
+    }
+    if isinstance(state.get("etag"), str) and state["etag"]:
+        headers["If-None-Match"] = state["etag"]
+    try:
+        status, resp_headers, body = github_get_release(UPDATE_API_URL, headers, 5)
+        if status == 304:
+            updated["last_error"] = None
+            return updated
+        if status != 200:
+            raise RuntimeError(f"GitHub API returned {status}")
+        payload = json.loads(body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise RuntimeError("GitHub API returned a non-object payload")
+        tag_version = parse_semver(payload.get("tag_name"))
+        if tag_version is None:
+            raise RuntimeError("latest GitHub Release tag is not a plain semantic version")
+        canonical = format_semver(tag_version)
+        etag = resp_headers.get("ETag") or resp_headers.get("etag")
+        updated["etag"] = etag if isinstance(etag, str) else state.get("etag")
+        updated["latest_version"] = canonical
+        url = payload.get("html_url")
+        updated["release_url"] = url if isinstance(url, str) else ""
+        title = payload.get("name")
+        updated["release_title"] = title if isinstance(title, str) and title.strip() else f"Release {canonical}"
+        updated["published_ms"] = _parse_github_date(payload.get("published_at"))
+        updated["last_error"] = None
+        return updated
+    except Exception as exc:  # noqa: BLE001 - a failed check keeps the last good release
+        updated["last_error"] = str(exc) or exc.__class__.__name__
+        if updated.get("latest_version") is None:
+            try:
+                tags = _git_ls_remote_latest_tags()
+            except Exception:  # noqa: BLE001
+                tags = []
+            if tags:
+                latest = format_semver(tags[-1])
+                updated["latest_version"] = latest
+                updated["release_url"] = f"{UPDATE_RELEASE_URL}v{latest}"
+                updated["release_title"] = ""
+                updated["published_ms"] = None
+        return updated
+
+
+def _store_fetched_update(fetched):
+    with _UPDATE_LOCK:
+        latest = read_update_state()
+        fetched["job"] = latest.get("job")
+        write_update_state(fetched)
+
+
+def check_for_update(force=True, now_value=None):
+    current_ms = now_ms() if now_value is None else int(now_value)
+    with _UPDATE_LOCK:
+        state = read_update_state()
+        if not force and state["checked_ms"] is not None and current_ms - state["checked_ms"] < UPDATE_CHECK_MIN_INTERVAL_MS:
+            return state
+        if _UPDATE_CHECKING["active"]:
+            return state
+        _UPDATE_CHECKING["active"] = True
+    try:
+        fetched = _fetch_update_state(state, current_ms)
+    finally:
+        with _UPDATE_LOCK:
+            _UPDATE_CHECKING["active"] = False
+    _store_fetched_update(fetched)
+    return fetched
+
+
+def _background_update_check():
+    try:
+        state = read_update_state()
+        fetched = _fetch_update_state(state, now_ms())
+        _store_fetched_update(fetched)
+    finally:
+        with _UPDATE_LOCK:
+            _UPDATE_CHECKING["active"] = False
+
+
+def start_background_update_check():
+    with _UPDATE_LOCK:
+        if _UPDATE_CHECKING["active"]:
+            return False
+        _UPDATE_CHECKING["active"] = True
+    thread = threading.Thread(target=_background_update_check, daemon=True, name="steadyloop-update-check")
+    thread.start()
+    return True
+
+
+def reconcile_update_job(force=False):
+    with _UPDATE_LOCK:
+        if _UPDATE_RECONCILED["done"] and not force:
+            return
+        _UPDATE_RECONCILED["done"] = True
+        state = read_update_state()
+        job = state.get("job")
+        if not isinstance(job, dict) or job.get("state") != "restarting":
+            return
+        current = master_version()
+        if current == job.get("target"):
+            job["state"] = "done"
+            job["success"] = True
+            job["error"] = None
+        else:
+            job["state"] = "failed"
+            job["success"] = False
+            job["error"] = f"restart did not load v{job.get('target')} (running v{current})"
+        job["finished_ms"] = now_ms()
+        state["job"] = job
+        write_update_state(state)
+
+
+def active_update_projects(scan_roots=None):
+    projects = discover_projects(scan_roots)
+    active = []
+    for project_id in sorted(projects):
+        if read_active_controller(Path(projects[project_id]["loop_dir"])):
+            active.append(project_id)
+    return active
+
+
+def update_status(scan_roots=None):
+    reconcile_update_job()
+    with _UPDATE_LOCK:
+        state = read_update_state()
+        checking = bool(_UPDATE_CHECKING["active"])
+    now = now_ms()
+    job = state.get("job")
+    job_state = job.get("state") if isinstance(job, dict) else None
+    busy = job_state in {"applying", "restarting"}
+    if not busy and not checking:
+        checked = state.get("checked_ms")
+        if checked is None or now - checked >= UPDATE_CHECK_TTL_MS:
+            start_background_update_check()
+            with _UPDATE_LOCK:
+                checking = bool(_UPDATE_CHECKING["active"])
+    current = master_version()
+    latest = state.get("latest_version")
+    available = update_available_for(current, latest)
+    active = active_update_projects(scan_roots)
+    if job_state in {"applying", "restarting"}:
+        state_name = job_state
+    elif checking:
+        state_name = "checking"
+    else:
+        state_name = "idle"
+    blocked_reason = None
+    if available and active:
+        blocked_reason = f"stop active controllers before updating: {', '.join(active)}"
+    return {
+        "current_version": current,
+        "latest_version": latest,
+        "update_available": available,
+        "release_url": state.get("release_url") or "",
+        "release_title": state.get("release_title") or "",
+        "published_ms": state.get("published_ms"),
+        "checked_ms": state.get("checked_ms"),
+        "error": state.get("last_error"),
+        "checking": checking,
+        "state": state_name,
+        "job": job,
+        "blocked_reason": blocked_reason,
+        "active_projects": active,
+    }
+
+
+def _chmod_writable(root):
+    root = Path(root)
+    try:
+        os.chmod(root, os.stat(root).st_mode | 0o200)
+    except OSError:
+        pass
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in dirs:
+            try:
+                path = Path(cur) / name
+                os.chmod(path, path.stat().st_mode | 0o200)
+            except OSError:
+                pass
+        for name in files:
+            try:
+                path = Path(cur) / name
+                os.chmod(path, path.stat().st_mode | 0o200)
+            except OSError:
+                pass
+
+
+def _git_env():
+    env = subproc_env()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _git_fetch_tags(master_dir):
+    try:
+        res = subprocess.run(
+            ["git", "fetch", "--tags", "origin"],
+            cwd=str(master_dir), capture_output=True, text=True, timeout=30, env=_git_env(),
+        )
+        return res.returncode, res.stdout, res.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "git fetch --tags origin timed out after 30s"
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def _find_release_tag(master_dir, target):
+    rc, out, _err = run_git(master_dir, "tag", "--list")
+    if rc != 0:
+        return None
+    wanted = parse_semver(target)
+    matches = [name.strip() for name in out.splitlines() if parse_semver(name.strip()) == wanted]
+    for preferred in (f"v{format_semver(wanted)}", format_semver(wanted)):
+        if preferred in matches:
+            return preferred
+    return matches[0] if matches else None
+
+
+def _start_update_worker(fn, *args):
+    thread = threading.Thread(target=fn, args=args, daemon=True, name="steadyloop-update-apply")
+    thread.start()
+    return thread
+
+
+def _restart_web_service():
+    subprocess.Popen(
+        ["systemctl", "--user", "restart", UPDATE_RESTART_UNIT],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=subproc_env(),
+    )
+
+
+def _set_update_job(**fields):
+    with _UPDATE_LOCK:
+        state = read_update_state()
+        job = state.get("job")
+        if not isinstance(job, dict):
+            job = {}
+        job.update(fields)
+        state["job"] = job
+        write_update_state(state)
+        return job
+
+
+def _reseal_master(master_dir):
+    master_path = Path(master_dir)
+    lock_path = master_path / distribution.SEAL
+    record = json.loads(lock_path.read_text(encoding="utf-8"))
+    files = sorted(record["files"].keys())
+    distribution.verify_template(master_path)  # tag content must match the lock it shipped
+    distribution.seal(master_path, files)
+    return distribution.verify_template(master_path)
+
+
+def _run_update_job(target, tag, prev_head):
+    master = MASTER_DIR
+    try:
+        _chmod_writable(master)
+        rc, out, err = run_git(master, "checkout", "--detach", f"refs/tags/{tag}")
+        if rc != 0:
+            raise RuntimeError(f"git checkout {tag} failed: {err or out}")
+        _reseal_master(master)
+        try:
+            res = subprocess.run(
+                [sys.executable, "-B", "run.py", "version", "--json"],
+                cwd=str(master), capture_output=True, text=True, timeout=60, env=subproc_env(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("run.py version --json timed out") from exc
+        if res.returncode != 0:
+            raise RuntimeError(f"run.py version failed: {(res.stderr or res.stdout).strip()}")
+        text = (res.stdout or "").strip()
+        try:
+            payload = json.loads(text if text else "{}")
+        except ValueError as exc:
+            raise RuntimeError("run.py version --json returned invalid JSON") from exc
+        if not isinstance(payload, dict) or str(payload.get("version")) != target:
+            reported = payload.get("version") if isinstance(payload, dict) else None
+            raise RuntimeError(f"checked out tree reports version {reported}, expected {target}")
+        if payload.get("modified_files") != []:
+            raise RuntimeError("checked out tree does not match its sealed file list")
+    except Exception as exc:  # noqa: BLE001 - rollback and record the failure
+        error = str(exc) or exc.__class__.__name__
+        try:
+            _chmod_writable(master)
+            rc, _out, _err = run_git(master, "checkout", "--detach", prev_head)
+            if rc == 0:
+                _reseal_master(master)
+        except Exception:  # noqa: BLE001 - keep the original failure as the recorded error
+            pass
+        _set_update_job(state="failed", success=False, error=error, finished_ms=now_ms())
+        return
+    _set_update_job(state="restarting", error=None)
+    try:
+        _restart_web_service()
+    except Exception as exc:  # noqa: BLE001
+        _set_update_job(state="failed", success=False, error=f"service restart failed: {exc}", finished_ms=now_ms())
+
+
+def apply_update(body, scan_roots=None):
+    target_parts = parse_semver(body.get("version"))
+    if target_parts is None:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "version must be a plain semantic version"}
+    target = format_semver(target_parts)
+    state = read_update_state()
+    job = state.get("job")
+    if isinstance(job, dict) and job.get("state") in {"applying", "restarting"}:
+        return HTTPStatus.CONFLICT, {"ok": False, "error": "an update is already in progress", "job": job}
+    if state.get("latest_version") is None:
+        check_for_update(force=True)
+        state = read_update_state()
+    current = master_version()
+    latest = state.get("latest_version")
+    if not update_available_for(current, latest) or parse_semver(latest) != target_parts:
+        return HTTPStatus.CONFLICT, {"ok": False, "error": f"no update available to v{target}"}
+    if parse_semver(current) == target_parts:
+        return HTTPStatus.CONFLICT, {"ok": False, "error": f"master is already at v{target}"}
+    active = active_update_projects(scan_roots)
+    if active:
+        reason = f"stop active controllers before updating: {', '.join(active)}"
+        return HTTPStatus.CONFLICT, {
+            "ok": False,
+            "error": reason,
+            "blocked_reason": reason,
+            "active_projects": active,
+        }
+
+    master = MASTER_DIR
+    rc, out, _err = run_git(master, "rev-parse", "--is-inside-work-tree")
+    if rc != 0 or out.strip() != "true":
+        return HTTPStatus.CONFLICT, {"ok": False, "error": "master is not a git work tree; update it manually"}
+    rc, top, _err = run_git(master, "rev-parse", "--show-toplevel")
+    if rc != 0 or Path(top.strip()).resolve() != Path(master).resolve():
+        return HTTPStatus.CONFLICT, {"ok": False, "error": "master is not a repository root; update it manually"}
+    rc, origin, _err = run_git(master, "remote", "get-url", "origin")
+    if rc != 0 or not origin.strip():
+        return HTTPStatus.CONFLICT, {"ok": False, "error": "master has no git origin remote; update it manually"}
+    rc, porcelain, err = run_git(master, "status", "--porcelain")
+    if rc != 0:
+        return HTTPStatus.CONFLICT, {"ok": False, "error": f"git status failed: {err or porcelain}"}
+    if porcelain.strip():
+        return HTTPStatus.CONFLICT, {"ok": False, "error": "master working tree has uncommitted changes; commit or clean them before updating"}
+    rc, head, err = run_git(master, "rev-parse", "HEAD")
+    if rc != 0 or not HEX_SHA_RE.match(head.strip()):
+        return HTTPStatus.CONFLICT, {"ok": False, "error": f"could not read master HEAD: {err or head}"}
+    prev_head = head.strip()
+    rc, out, err = _git_fetch_tags(master)
+    if rc != 0:
+        return HTTPStatus.CONFLICT, {"ok": False, "error": f"git fetch --tags origin failed: {err or out}"}
+    tag = _find_release_tag(master, target)
+    if not tag:
+        return HTTPStatus.CONFLICT, {"ok": False, "error": f"release tag v{target} was not found on origin"}
+    job = {
+        "state": "applying",
+        "target": target,
+        "prev_head": prev_head,
+        "started_ms": now_ms(),
+        "finished_ms": None,
+        "error": None,
+        "success": None,
+    }
+    with _UPDATE_LOCK:
+        latest_state = read_update_state()
+        latest_state["job"] = job
+        write_update_state(latest_state)
+    _start_update_worker(_run_update_job, target, tag, prev_head)
+    return HTTPStatus.ACCEPTED, {"ok": True, "job": job}
+
+
 def read_service_status(proj):
     svc = _match_service_for_project(proj["id"], proj["name"])
     if not svc:
@@ -2964,6 +3513,10 @@ def make_handler(scan_roots=None):
                 self._send_json(HTTPStatus.OK, deepseek_guard_status(), head_only=head_only)
                 return
 
+            if path == "/api/update/status":
+                self._send_json(HTTPStatus.OK, update_status(scan_roots), head_only=head_only)
+                return
+
             parts = [unquote(seg) for seg in path.strip("/").split("/") if seg]
             if len(parts) >= 3 and parts[0] == "api" and parts[1] == "projects":
                 proj = self._get_project(parts[2])
@@ -3095,6 +3648,19 @@ def make_handler(scan_roots=None):
             if len(parts) == 2 and parts[0] == "api" and parts[1] == "install":
                 status, payload = perform_install(body)
                 self._send_json(status, payload)
+                return
+            if len(parts) == 3 and parts[0] == "api" and parts[1] == "update":
+                if parts[2] == "check":
+                    force_raw = body.get("force", True)
+                    force = force_raw if isinstance(force_raw, bool) else True
+                    check_for_update(force=force)
+                    self._send_json(HTTPStatus.OK, update_status(scan_roots))
+                    return
+                if parts[2] == "apply":
+                    status, payload = apply_update(body, scan_roots)
+                    self._send_json(status, payload)
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "deepseek" and parts[2] == "guard":
                 enabled = body.get("enabled")
@@ -3341,6 +3907,7 @@ def main():
     parser.add_argument("--port", type=int, default=int(os.environ.get("STEADYLOOP_WEB_PORT", str(DEFAULT_PORT))))
     args = parser.parse_args()
     server = CockpitHTTPServer((args.host, args.port), make_handler())
+    reconcile_update_job()
     start_deepseek_guard_thread()
     stamp = compute_build_stamp()
     print(f"SteadyLoop Web Cockpit {master_version()} (build {stamp}) listening on http://{args.host}:{args.port}", flush=True)

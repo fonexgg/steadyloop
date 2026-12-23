@@ -7,6 +7,53 @@ Every entry was observed on the sealed master. Test counts come from
 deterministic CLI worker stand-ins over real Git repositories, so a green suite
 proves controller behavior, not that a specific model follows the protocol.
 
+## Release 3.1.9 (23.12.2026)
+
+Web Cockpit-only release: no controller module (`run.py`, `runner.py`, `state.py`,
+`protocol.py`, `agents.py`, `workspace.py`, `prompts.md`) changed, so installed
+project copies keep working and upgrading is optional.
+
+- Added a GitHub Release update check for the SteadyLoop master.
+  `GET /api/update/status` serves the cached result and kicks a background
+  refresh when older than 6 hours (never calls GitHub from the 3 s browser poll);
+  `POST /api/update/check` forces a refresh with a 30 s minimum unless `force` is
+  true; `POST /api/update/apply {"version": "x.y.z"}` starts an update. Requests
+  send `User-Agent: SteadyLoop/<version>` and
+  `Accept: application/vnd.github+json`, use a 5 s timeout and ETag/If-None-Match
+  304 support, fall back to `git ls-remote --tags origin`, and keep the last good
+  release when a check fails. Cache lives at
+  `~/.local/state/steadyloop-web/update-state.json` (directory 0700, file 0600),
+  overridable with `STEADYLOOP_UPDATE_STATE`. Semantic versions compare
+  numerically; prereleases and non-matching tags are ignored.
+- The updater returns 409 with `blocked_reason` while any discovered project has
+  an active controller, or when the working tree is dirty, the master is not a
+  git work tree/root, origin is missing, the requested version is wrong or
+  already current, or a job is running. It fetches origin tags, checks out the
+  exact release tag detached, verifies the tag's `.template-lock.json`, restores
+  the canonical seal with `install.seal`, confirms `run.py version --json`
+  reports the target with zero modified files, then returns 202 and restarts
+  `steadyloop-web.service` detached. Pre-restart failures roll back to the
+  recorded previous HEAD and reseal; job state persists in the state file and a
+  startup reconciliation marks the restart succeeded or failed.
+- Frontend: two-row header. Row 1 keeps the brand/version and sync meta plus
+  Refresh, Install repo, Queue item, DeepSeek check and Theme; row 2 pairs
+  project tabs (horizontal scroll, phone `<select>`) with the update area. The
+  update area shows up-to-date with Finnish checked time and `Check now`, update
+  available with a primary `Update to vX.Y.Z` button and current to latest text,
+  checking, updating/restarting with a 1.5 s `/api/health` poll up to 60 s before
+  reload, and error/pending with tooltip. Project tabs show a subtle `behind`
+  chip and title when the copy lags master so the existing Upgrade stays
+  visible. Update area wraps cleanly at 360 px and on phones sits below the
+  full-width project select.
+- CI fix: the custom-directory install endpoint test stubs a fake `hermes` CLI on
+  `PATH` so `doctor` passes on GitHub Actions runners without Hermes; verified
+  locally with a stripped `PATH` and temporary `HOME`.
+- Verification on the sealed master: `python3 -B -m unittest discover -s tests -q`
+  passed 232 tests; `python3 -B -m unittest -v web/test_web.py` passed 30 tests;
+  `python3 -B run.py doctor` reports `SteadyLoop 3.1.9` with
+  `sealed template: 50 files verified`; `run.py version --json` reports release
+  3.1.9 with `modified_files: []`.
+
 ## Release 3.1.8 (23.12.2026)
 
 Web Cockpit-only release: no controller module (`run.py`, `runner.py`, `state.py`,

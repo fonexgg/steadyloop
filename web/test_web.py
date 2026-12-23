@@ -2,6 +2,7 @@
 
 from http.client import HTTPConnection
 import calendar
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -491,6 +492,19 @@ class SteadyLoopWebTests(unittest.TestCase):
         self.assertFalse(backup_marker.exists())
 
     def test_install_repos_and_install_endpoint_with_custom_directory(self):
+        # CI runners have no hermes CLI on PATH; stub the doctor probe binary.
+        fake_bin = self.base / "fake-bin"
+        fake_bin.mkdir()
+        fake_hermes = fake_bin / "hermes"
+        fake_hermes.write_text(
+            "#!/bin/sh\necho '--query-file --format stream-json --oneshot --resume --in'\n",
+            encoding="utf-8",
+        )
+        fake_hermes.chmod(0o755)
+        path_patch = mock.patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
+
         fresh = self.base / "fresh-repo"
         (fresh / "src").mkdir(parents=True)
         (fresh / "tests").mkdir()
@@ -1048,6 +1062,432 @@ class DeepSeekGuardPlanTests(unittest.TestCase):
             self.assertEqual(state["last_modes"], {"demo-app": "once"})
             actions = web_server.deepseek_guard_plan(_utc_ms(2027, 5, 6, 2, 0, 0), self._projects(True), state)
             self.assertEqual(actions[0]["paused_entry"]["mode"], "once")
+
+
+def _isolate_update_state(testcase, base):
+    state_path = base / "update-state" / "update-state.json"
+    env_patch = mock.patch.dict(os.environ, {"STEADYLOOP_UPDATE_STATE": str(state_path)})
+    env_patch.start()
+    testcase.addCleanup(env_patch.stop)
+    for attr, value in (("_UPDATE_RECONCILED", {"done": False}), ("_UPDATE_CHECKING", {"active": False})):
+        patcher = mock.patch.object(web_server, attr, value)
+        patcher.start()
+        testcase.addCleanup(patcher.stop)
+    return state_path
+
+
+def _copy_master_files(dest, version):
+    lock_files = sorted(json.loads((MASTER / ".template-lock.json").read_text(encoding="utf-8"))["files"])
+    dest.mkdir(parents=True)
+    for name in lock_files:
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((MASTER / name).read_bytes())
+    (dest / "VERSION").write_text(version + "\n", encoding="ascii")
+    return lock_files
+
+
+def _chmod_tree_writable(root):
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in [*dirs, *files]:
+            path = Path(cur) / name
+            try:
+                os.chmod(path, path.stat().st_mode | 0o200)
+            except OSError:
+                pass
+
+
+class UpdateCheckUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.state_path = _isolate_update_state(self, self.base)
+        (self.base / "empty").mkdir()
+
+    def test_semver_parse_and_compare(self):
+        self.assertEqual(web_server.parse_semver("v3.1.9"), (3, 1, 9))
+        self.assertEqual(web_server.parse_semver("3.1.10"), (3, 1, 10))
+        self.assertIsNone(web_server.parse_semver("v3.1"))
+        self.assertIsNone(web_server.parse_semver("v3.1.9-rc1"))
+        self.assertIsNone(web_server.parse_semver("nightly"))
+        self.assertIsNone(web_server.parse_semver(None))
+        self.assertTrue(web_server.update_available_for("3.1.8", "3.1.9"))
+        self.assertTrue(web_server.update_available_for("3.1.9", "3.1.10"))
+        self.assertFalse(web_server.update_available_for("3.1.10", "3.1.9"))
+        self.assertFalse(web_server.update_available_for("3.1.9", "v3.1.9"))
+        self.assertFalse(web_server.update_available_for("3.1.9", "not-a-version"))
+
+    def test_github_cache_etag_and_failure_keeps_last_good(self):
+        published = datetime(2026, 12, 23, 18, 0, tzinfo=timezone.utc)
+        body = json.dumps({
+            "tag_name": "v3.1.9",
+            "name": "Release 3.1.9",
+            "html_url": "https://github.com/fonexgg/steadyloop/releases/tag/v3.1.9",
+            "published_at": published.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "draft": False,
+            "prerelease": False,
+        }).encode("utf-8")
+        calls = []
+
+        def fake_get(url, headers, timeout=5):
+            calls.append({"url": url, "headers": dict(headers), "timeout": timeout})
+            if len(calls) == 1:
+                return 200, {"ETag": '"abc123"'}, body
+            if len(calls) == 2:
+                return 304, {}, b""
+            raise RuntimeError("network unreachable")
+
+        with mock.patch.object(web_server, "master_version", return_value="3.1.8"), \
+                mock.patch.object(web_server, "github_get_release", side_effect=fake_get):
+            state = web_server.check_for_update(force=True, now_value=1_000_000)
+            self.assertEqual(state["latest_version"], "3.1.9")
+            self.assertEqual(state["etag"], '"abc123"')
+            self.assertEqual(state["checked_ms"], 1_000_000)
+            self.assertIsNone(state["last_error"])
+            self.assertEqual(state["release_title"], "Release 3.1.9")
+            self.assertEqual(state["release_url"], "https://github.com/fonexgg/steadyloop/releases/tag/v3.1.9")
+            self.assertEqual(state["published_ms"], int(published.timestamp() * 1000))
+            self.assertEqual(calls[0]["url"], web_server.UPDATE_API_URL)
+            self.assertEqual(calls[0]["timeout"], 5)
+            self.assertEqual(calls[0]["headers"]["User-Agent"], "SteadyLoop/3.1.8")
+            self.assertEqual(calls[0]["headers"]["Accept"], "application/vnd.github+json")
+            self.assertNotIn("If-None-Match", calls[0]["headers"])
+            self.assertEqual(self.state_path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(self.state_path.stat().st_mode & 0o777, 0o600)
+            self.assertIsNone(ISO_DATE_RE.search(self.state_path.read_text(encoding="utf-8")))
+
+            cached = web_server.check_for_update(force=True, now_value=1_010_000)
+            self.assertEqual(calls[1]["headers"]["If-None-Match"], '"abc123"')
+            self.assertEqual(cached["latest_version"], "3.1.9")
+            self.assertEqual(cached["checked_ms"], 1_010_000)
+            self.assertIsNone(cached["last_error"])
+
+            failed = web_server.check_for_update(force=True, now_value=1_020_000)
+            self.assertEqual(failed["latest_version"], "3.1.9")
+            self.assertEqual(failed["checked_ms"], 1_020_000)
+            self.assertIn("network unreachable", failed["last_error"])
+            web_server.write_update_state({**failed, "checked_ms": web_server.now_ms()})
+            payload = web_server.update_status(scan_roots=[self.base / "empty"])
+            self.assertTrue(payload["update_available"])
+            self.assertEqual(payload["latest_version"], "3.1.9")
+            self.assertIn("network unreachable", payload["error"])
+            self.assertEqual(len(calls), 3)
+            self.assertIsNone(ISO_DATE_RE.search(json.dumps(payload)))
+
+    def test_check_min_interval_and_current_is_latest(self):
+        calls = []
+        body = json.dumps({
+            "tag_name": "v3.1.8",
+            "name": "Release 3.1.8",
+            "html_url": "",
+            "published_at": "",
+        }).encode("utf-8")
+
+        def fake_get(url, headers, timeout=5):
+            calls.append(dict(headers))
+            return 200, {}, body
+
+        with mock.patch.object(web_server, "master_version", return_value="3.1.8"), \
+                mock.patch.object(web_server, "github_get_release", side_effect=fake_get):
+            state = web_server.check_for_update(force=True, now_value=5_000_000)
+            self.assertEqual(state["latest_version"], "3.1.8")
+            self.assertIsNone(state["published_ms"])
+            self.assertFalse(web_server.update_available_for("3.1.8", state["latest_version"]))
+            web_server.check_for_update(force=False, now_value=5_010_000)
+            self.assertEqual(len(calls), 1)
+            web_server.check_for_update(force=False, now_value=5_031_000)
+            self.assertEqual(len(calls), 2)
+
+
+def _build_master_fixture(base, publish_v319=True, break_seal=False):
+    origin = base / "origin.git"
+    upstream = base / "upstream"
+    origin.mkdir()
+    _run_git(origin, "init", "--bare")
+    files = _copy_master_files(upstream, "3.1.8")
+    _run_git(upstream, "init")
+    _run_git(upstream, "config", "user.name", "Test")
+    _run_git(upstream, "config", "user.email", "test@example.com")
+    distribution.seal(upstream, files)
+    _run_git(upstream, "add", "-A")
+    _run_git(upstream, "commit", "-m", "v3.1.8")
+    _run_git(upstream, "tag", "v3.1.8")
+    _run_git(upstream, "remote", "add", "origin", str(origin))
+    _run_git(upstream, "push", "origin", "HEAD:main", "--tags")
+    master = base / "master"
+    _run_git(base, "clone", "-b", "main", str(origin), str(master))
+    distribution.seal(master, files)
+    if publish_v319:
+        _chmod_tree_writable(upstream)
+        (upstream / "VERSION").write_text("3.1.9\n", encoding="ascii")
+        if not break_seal:
+            distribution.seal(upstream, files)
+        _run_git(upstream, "add", "-A")
+        _run_git(upstream, "commit", "-m", "v3.1.9")
+        _run_git(upstream, "tag", "v3.1.9")
+        _run_git(upstream, "push", "origin", "HEAD:main", "--tags")
+    return origin, upstream, master, files
+
+
+class UpdateApplyGitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        _isolate_update_state(self, self.base)
+        data_dir = self.base / "data"
+        data_dir.mkdir()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), web_server.make_handler(scan_roots=[data_dir]))
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def _req(self, method, path, body=None):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=20)
+        raw = None
+        hdrs = {}
+        if body is not None:
+            raw = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+            hdrs["Content-Length"] = str(len(raw))
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp.status, data
+
+    def _prepare_apply(self, master):
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(master), text=True).strip()
+        web_server.write_update_state({
+            **web_server.default_update_state(),
+            "checked_ms": web_server.now_ms(),
+            "latest_version": "3.1.9",
+            "release_url": "https://github.com/fonexgg/steadyloop/releases/tag/v3.1.9",
+            "release_title": "Release 3.1.9",
+        })
+        return head
+
+    def test_apply_checks_out_tag_reseals_and_marks_restarting(self):
+        _origin, _upstream, master, _files = _build_master_fixture(self.base)
+        prev_head = self._prepare_apply(master)
+        restarts = []
+
+        def run_sync(fn, *args):
+            fn(*args)
+
+        with mock.patch.object(web_server, "MASTER_DIR", master), \
+                mock.patch.object(web_server, "_start_update_worker", side_effect=run_sync), \
+                mock.patch.object(web_server, "_restart_web_service", side_effect=lambda: restarts.append(True)):
+            st, raw = self._req("POST", "/api/update/apply", body={"version": "3.1.9"})
+            self.assertEqual(st, 202, raw.decode("utf-8"))
+            payload = json.loads(raw)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["job"]["prev_head"], prev_head)
+            self.assertEqual(payload["job"]["state"], "applying")
+            self.assertEqual(restarts, [True])
+            self.assertEqual((master / "VERSION").read_text(encoding="ascii").strip(), "3.1.9")
+            self.assertEqual((master / "VERSION").stat().st_mode & 0o777, 0o444)
+            self.assertEqual(master.stat().st_mode & 0o777, 0o555)
+            self.assertIn("sealed template", distribution.verify_template(master))
+            new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(master), text=True).strip()
+            self.assertNotEqual(new_head, prev_head)
+            job = web_server.read_update_state()["job"]
+            self.assertEqual(job["state"], "restarting")
+            # Startup reconciliation after the service reloads marks the job done.
+            web_server.reconcile_update_job(force=True)
+            done = web_server.read_update_state()["job"]
+            self.assertEqual(done["state"], "done")
+            self.assertTrue(done["success"])
+            self.assertEqual(done["target"], "3.1.9")
+
+    def test_apply_rolls_back_when_tag_seal_is_broken(self):
+        _origin, _upstream, master, _files = _build_master_fixture(self.base, break_seal=True)
+        prev_head = self._prepare_apply(master)
+        restarts = []
+
+        def run_sync(fn, *args):
+            fn(*args)
+
+        with mock.patch.object(web_server, "MASTER_DIR", master), \
+                mock.patch.object(web_server, "_start_update_worker", side_effect=run_sync), \
+                mock.patch.object(web_server, "_restart_web_service", side_effect=lambda: restarts.append(True)):
+            st, raw = self._req("POST", "/api/update/apply", body={"version": "3.1.9"})
+            self.assertEqual(st, 202, raw.decode("utf-8"))
+            self.assertEqual(restarts, [])
+            job = web_server.read_update_state()["job"]
+            self.assertEqual(job["state"], "failed")
+            self.assertFalse(job["success"])
+            self.assertIn("integrity", job["error"])
+            self.assertEqual((master / "VERSION").read_text(encoding="ascii").strip(), "3.1.8")
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(master), text=True).strip()
+            self.assertEqual(head, prev_head)
+            self.assertEqual((master / "VERSION").stat().st_mode & 0o777, 0o444)
+            self.assertIn("sealed template", distribution.verify_template(master))
+
+
+def _http_request(port, method, path, body=None):
+    conn = HTTPConnection("127.0.0.1", port, timeout=20)
+    raw = None
+    hdrs = {}
+    if body is not None:
+        raw = json.dumps(body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+        hdrs["Content-Length"] = str(len(raw))
+    conn.request(method, path, body=raw, headers=hdrs)
+    resp = conn.getresponse()
+    data = resp.read()
+    headers = {k.lower(): v for k, v in resp.getheaders()}
+    conn.close()
+    return resp.status, headers, data
+
+
+class UpdateHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.state_path = _isolate_update_state(self, self.base)
+        self.data_dir = self.base / "data"
+        loop_dir = self.data_dir / "demo-app" / "loop"
+        loop_dir.mkdir(parents=True)
+        (loop_dir / "run.py").write_text("print('stub')\n", encoding="utf-8")
+        (loop_dir / "config.json").write_text("{}\n", encoding="utf-8")
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), web_server.make_handler(scan_roots=[self.data_dir]))
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def _current_and_latest(self):
+        current = (MASTER / "VERSION").read_text(encoding="ascii").strip()
+        parts = web_server.parse_semver(current)
+        latest = web_server.format_semver((parts[0], parts[1], parts[2] + 1))
+        return current, latest
+
+    def test_update_status_and_check_endpoints(self):
+        current, latest = self._current_and_latest()
+        published = datetime(2026, 12, 23, 18, 0, tzinfo=timezone.utc)
+        release = json.dumps({
+            "tag_name": f"v{latest}",
+            "name": f"Release {latest}",
+            "html_url": f"https://github.com/fonexgg/steadyloop/releases/tag/v{latest}",
+            "published_at": published.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }).encode("utf-8")
+        calls = []
+
+        def fake_get(url, headers, timeout=5):
+            calls.append(dict(headers))
+            return 200, {"ETag": '"e1"'}, release
+
+        with mock.patch.object(web_server, "github_get_release", side_effect=fake_get):
+            st, _hdrs, raw = _http_request(self.port, "POST", "/api/update/check", {"force": True})
+            self.assertEqual(st, 200, raw.decode("utf-8"))
+            self.assertIsNone(ISO_DATE_RE.search(raw.decode("utf-8")))
+            check = json.loads(raw)
+            self.assertEqual(check["current_version"], current)
+            self.assertEqual(check["latest_version"], latest)
+            self.assertTrue(check["update_available"])
+            self.assertEqual(check["state"], "idle")
+            self.assertEqual(check["checked_ms"], check["checked_ms"])
+            self.assertIsInstance(check["checked_ms"], int)
+            self.assertEqual(check["published_ms"], int(published.timestamp() * 1000))
+            self.assertIsNone(check["error"])
+            self.assertEqual(check["active_projects"], [])
+            self.assertIsNone(check["blocked_reason"])
+            self.assertEqual(calls[0]["User-Agent"], f"SteadyLoop/{current}")
+            self.assertEqual(calls[0]["Accept"], "application/vnd.github+json")
+            self.assertTrue(self.state_path.is_file())
+            self.assertEqual(self.state_path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(self.state_path.stat().st_mode & 0o777, 0o600)
+
+            st2, hdrs2, raw2 = _http_request(self.port, "GET", "/api/update/status")
+            self.assertEqual(st2, 200)
+            self.assertEqual(hdrs2["cache-control"], "no-store")
+            self.assertIsNone(ISO_DATE_RE.search(raw2.decode("utf-8")))
+            status = json.loads(raw2)
+            self.assertEqual(status["latest_version"], latest)
+            self.assertTrue(status["update_available"])
+            self.assertEqual(len(calls), 1)
+
+            st3, _h3, _r3 = _http_request(self.port, "POST", "/api/update/check", {"force": False})
+            self.assertEqual(st3, 200)
+            self.assertEqual(len(calls), 1)
+
+            with mock.patch.object(web_server, "github_get_release", side_effect=RuntimeError("offline")):
+                st4, _h4, raw4 = _http_request(self.port, "POST", "/api/update/check", {"force": True})
+            self.assertEqual(st4, 200, raw4.decode("utf-8"))
+            failed = json.loads(raw4)
+            self.assertEqual(failed["latest_version"], latest)
+            self.assertTrue(failed["update_available"])
+            self.assertIn("offline", failed["error"])
+
+    def test_apply_refusals(self):
+        current, latest = self._current_and_latest()
+        fresh = {
+            **web_server.default_update_state(),
+            "checked_ms": web_server.now_ms(),
+            "latest_version": latest,
+            "release_url": f"https://github.com/fonexgg/steadyloop/releases/tag/v{latest}",
+        }
+        web_server.write_update_state(fresh)
+
+        st_bad, _, raw_bad = _http_request(self.port, "POST", "/api/update/apply", {"version": "../x"})
+        self.assertEqual(st_bad, 400, raw_bad.decode("utf-8"))
+        st_wrong, _, raw_wrong = _http_request(self.port, "POST", "/api/update/apply", {"version": f"{latest}-bogus"})
+        self.assertEqual(st_wrong, 400, raw_wrong.decode("utf-8"))
+        wrong_parts = web_server.parse_semver(latest)
+        wrong_version = web_server.format_semver((wrong_parts[0], wrong_parts[1], wrong_parts[2] + 1))
+        st_wrong2, _, raw_wrong2 = _http_request(self.port, "POST", "/api/update/apply", {"version": wrong_version})
+        self.assertEqual(st_wrong2, 409, raw_wrong2.decode("utf-8"))
+        self.assertIn("no update available", raw_wrong2.decode("utf-8"))
+
+        with mock.patch.object(web_server, "read_active_controller", return_value={"pid": 4242, "token": "t"}):
+            st_active, _, raw_active = _http_request(self.port, "POST", "/api/update/apply", {"version": latest})
+        self.assertEqual(st_active, 409, raw_active.decode("utf-8"))
+        active_json = json.loads(raw_active)
+        self.assertIn("blocked_reason", active_json)
+        self.assertEqual(active_json["active_projects"], ["demo-app"])
+        self.assertIn("demo-app", active_json["error"])
+        self.assertIsNone(web_server.read_update_state()["job"])
+
+        not_git = self.base / "not-git-master"
+        not_git.mkdir()
+        (not_git / "VERSION").write_text(current + "\n", encoding="ascii")
+        with mock.patch.object(web_server, "MASTER_DIR", not_git), \
+                mock.patch.object(web_server, "read_active_controller", return_value=None):
+            st_nogit, _, raw_nogit = _http_request(self.port, "POST", "/api/update/apply", {"version": latest})
+        self.assertEqual(st_nogit, 409, raw_nogit.decode("utf-8"))
+        self.assertIn("not a git work tree", raw_nogit.decode("utf-8"))
+
+        dirty = self.base / "dirty-master"
+        dirty.mkdir()
+        (dirty / "VERSION").write_text(current + "\n", encoding="ascii")
+        _run_git(dirty, "init")
+        _run_git(dirty, "config", "user.name", "Test")
+        _run_git(dirty, "config", "user.email", "test@example.com")
+        _run_git(dirty, "add", "-A")
+        _run_git(dirty, "commit", "-m", "initial")
+        _run_git(dirty, "remote", "add", "origin", str(self.base / "missing-origin.git"))
+        (dirty / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+        with mock.patch.object(web_server, "MASTER_DIR", dirty), \
+                mock.patch.object(web_server, "read_active_controller", return_value=None):
+            st_dirty, _, raw_dirty = _http_request(self.port, "POST", "/api/update/apply", {"version": latest})
+        self.assertEqual(st_dirty, 409, raw_dirty.decode("utf-8"))
+        self.assertIn("uncommitted changes", raw_dirty.decode("utf-8"))
+
+        web_server.write_update_state({**web_server.default_update_state(), "checked_ms": web_server.now_ms(), "latest_version": current})
+        st_none, _, raw_none = _http_request(self.port, "POST", "/api/update/apply", {"version": latest})
+        self.assertEqual(st_none, 409, raw_none.decode("utf-8"))
+        self.assertIn("no update available", raw_none.decode("utf-8"))
 
 
 if __name__ == "__main__":
