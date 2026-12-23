@@ -210,3 +210,26 @@ Cockpit `/deploy` payload with per-step output.
 
 - Never restart a live service to test SteadyLoop itself. Use an isolated worktree
   and the unit fixtures in `web/test_web.py`.
+
+## DeepSeek peak check and guard
+
+The topbar `DeepSeek check` button toggles an auto guard that runs autonomous
+projects off-peak only. `GET /api/deepseek/peak` returns `now_ms`, `peak`,
+`next_change_ms`, `guard_enabled` and the paused project ids; `POST
+/api/deepseek/guard` with `{"enabled": true|false}` persists the toggle.
+
+- Peak hours are Monday-Friday 01:00-04:00 and 06:00-10:00 UTC, excluding Chinese
+  public holidays (a static date table in `web/server.py`, extended yearly from
+  the State Council notice). Evaluation is pure UTC, so DST never shifts the
+  window; the UI renders the countdown in local time.
+- State lives outside the repo at
+  `~/.local/state/steadyloop-web/deepseek-guard.json` (directory 0700, file
+  0600); override the path with `STEADYLOOP_DEEPSEEK_GUARD_STATE`.
+- A guard thread ticks every 10 s. It sends a graceful `run.py stop` 5 minutes
+  before a peak window, `run.py stop --now` once per peak window while a
+  controller is still active, and resumes `run.py start --watch` (or plain
+  `start` after a one-shot start) for entries in `paused` once off-peak with no
+  active controller. Disabling the guard stops further actions but keeps the
+  paused markers, so re-enabling resumes them on the next off-peak tick.
+- The guard never edits `.runtime` files or project state; it only calls the CLI
+  verbs and lets `run.py start` clear any leftover stop request.

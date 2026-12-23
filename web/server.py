@@ -2,8 +2,10 @@
 """SteadyLoop Web Cockpit server: read-only telemetry + graceful CLI controls over LAN."""
 
 import argparse
+import calendar
 import contextlib
-from datetime import datetime, timezone
+import copy
+from datetime import datetime, timedelta, timezone
 import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from urllib.parse import parse_qs, unquote, urlparse
 
 
@@ -54,11 +57,108 @@ PROJECT_MARKER_FILES = (
 _RESTART_LOCK = threading.Lock()
 _RESTART_JOBS = {}
 _SERVICES_CACHE = {"path": None, "mtime": 0.0, "data": []}
+_CACHE_LOCK = threading.Lock()
+_DISCOVER_CACHE = {}
+_GIT_STATE_CACHE = {}
+_SUMMARY_AHEAD_CACHE = {}
+_COMMITS_CACHE = {}
+_SERVICE_PROBE_CACHE = {}
+_BUILD_MTIME_CACHE = {}
+_DISCOVER_TTL_S = 5.0
+_GIT_STATE_TTL_S = 3.0
+_SUMMARY_AHEAD_TTL_S = 3.0
+_COMMITS_TTL_S = 3.0
+_SERVICE_PROBE_TTL_S = 8.0
+_BUILD_MTIME_TTL_S = 10.0
 _STATIC_ASSETS = {
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
+
+
+def invalidate_caches():
+    with _CACHE_LOCK:
+        _DISCOVER_CACHE.clear()
+        _GIT_STATE_CACHE.clear()
+        _SUMMARY_AHEAD_CACHE.clear()
+        _COMMITS_CACHE.clear()
+        _SERVICE_PROBE_CACHE.clear()
+        _BUILD_MTIME_CACHE.clear()
+
+
+def _cache_get(store, key, ttl_s):
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        entry = store.get(key)
+        if entry is not None and (now - entry[0]) < ttl_s:
+            return True, entry[1]
+    return False, None
+
+
+def _cache_put(store, key, value, max_entries=128):
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if len(store) >= max_entries:
+            store.clear()
+        store[key] = (now, value)
+
+
+def _safe_mtime_ns(path):
+    try:
+        st = Path(path).stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _resolve_git_dir(repo_root):
+    dot_git = Path(repo_root) / ".git"
+    try:
+        if dot_git.is_dir():
+            return dot_git, dot_git
+        if dot_git.is_file():
+            text = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if text.startswith("gitdir:"):
+                raw = text.split(":", 1)[1].strip()
+                gdir = Path(raw)
+                if not gdir.is_absolute():
+                    gdir = (dot_git.parent / gdir).resolve()
+                common_file = gdir / "commondir"
+                common_dir = gdir
+                if common_file.is_file():
+                    crel = common_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if crel:
+                        cpath = Path(crel)
+                        common_dir = cpath if cpath.is_absolute() else (gdir / cpath).resolve()
+                return gdir, common_dir
+    except OSError:
+        return None, None
+    return None, None
+
+
+def _git_dir_fingerprint(repo_root):
+    gdir, common_dir = _resolve_git_dir(repo_root)
+    if gdir is None:
+        return None
+    head_path = gdir / "HEAD"
+    head_txt = ""
+    try:
+        head_txt = head_path.read_text(encoding="utf-8", errors="ignore").strip()[:128]
+    except OSError:
+        pass
+    ref_fp = None
+    if head_txt.startswith("ref:"):
+        ref_rel = head_txt.split(":", 1)[1].strip()
+        ref_fp = _safe_mtime_ns(common_dir / ref_rel) or _safe_mtime_ns(gdir / ref_rel)
+    return (
+        head_txt,
+        _safe_mtime_ns(head_path),
+        ref_fp,
+        _safe_mtime_ns(common_dir / "packed-refs"),
+        _safe_mtime_ns(gdir / "index"),
+        _safe_mtime_ns(repo_root),
+    )
 
 
 def now_ms():
@@ -208,8 +308,16 @@ def _safe_is_dir(path):
         return False
 
 
-def discover_projects(scan_roots=None):
+def discover_projects(scan_roots=None, force_refresh=False):
     roots = scan_roots if scan_roots is not None else default_scan_roots()
+    cache_key = (
+        tuple(str(r) for r in roots),
+        tuple(_safe_mtime_ns(r) for r in roots),
+    )
+    if not force_refresh:
+        hit, cached = _cache_get(_DISCOVER_CACHE, cache_key, _DISCOVER_TTL_S)
+        if hit:
+            return dict(cached)
     found = {}
     seen_loop_dirs = set()
 
@@ -268,6 +376,7 @@ def discover_projects(scan_roots=None):
                     continue
                 if _safe_is_file(sub / INSTALL_MARKER):
                     _register(sub)
+    _cache_put(_DISCOVER_CACHE, cache_key, dict(found), max_entries=16)
     return found
 
 
@@ -358,7 +467,12 @@ def _match_service_for_project(project_id, project_name):
     return None
 
 
-def _probe_systemd_unit(unit_type, unit_name):
+def _probe_systemd_unit(unit_type, unit_name, force_refresh=False):
+    cache_key = (unit_type, unit_name)
+    if not force_refresh:
+        hit, cached = _cache_get(_SERVICE_PROBE_CACHE, cache_key, _SERVICE_PROBE_TTL_S)
+        if hit:
+            return dict(cached) if cached is not None else None
     cmd = ["systemctl"]
     if unit_type == "systemd-user":
         cmd.append("--user")
@@ -372,6 +486,7 @@ def _probe_systemd_unit(unit_type, unit_name):
     except (OSError, subprocess.SubprocessError):
         return None
     if res.returncode != 0:
+        _cache_put(_SERVICE_PROBE_CACHE, cache_key, None)
         return None
     parsed = {}
     for line_text in res.stdout.splitlines():
@@ -385,13 +500,15 @@ def _probe_systemd_unit(unit_type, unit_name):
             started_ms = int(float(enter_raw[1:]) * 1000)
         except ValueError:
             started_ms = None
-    return {
+    result = {
         "unit": unit_name,
         "scope": unit_type,
         "active_state": parsed.get("ActiveState", "unknown"),
         "sub_state": parsed.get("SubState", ""),
         "started_ms": started_ms,
     }
+    _cache_put(_SERVICE_PROBE_CACHE, cache_key, dict(result))
+    return result
 
 
 def _parse_docker_time(raw):
@@ -419,7 +536,12 @@ def _parse_docker_time(raw):
         return None
 
 
-def _probe_docker_container(container):
+def _probe_docker_container(container, force_refresh=False):
+    cache_key = ("docker", container)
+    if not force_refresh:
+        hit, cached = _cache_get(_SERVICE_PROBE_CACHE, cache_key, _SERVICE_PROBE_TTL_S)
+        if hit:
+            return dict(cached) if cached is not None else None
     try:
         res = subprocess.run(
             ["docker", "inspect", "--format", "{{.State.Status}}|{{.State.Running}}|{{.State.StartedAt}}", container],
@@ -428,12 +550,13 @@ def _probe_docker_container(container):
     except (OSError, subprocess.SubprocessError):
         return None
     if res.returncode != 0:
+        _cache_put(_SERVICE_PROBE_CACHE, cache_key, None)
         return None
     parts = res.stdout.strip().split("|")
     if len(parts) < 3:
         return None
     status, running, started_raw = parts[0].strip(), parts[1].strip(), parts[2].strip()
-    return {
+    result = {
         "unit": container,
         "container": container,
         "scope": "docker",
@@ -441,6 +564,8 @@ def _probe_docker_container(container):
         "sub_state": status,
         "started_ms": _parse_docker_time(started_raw),
     }
+    _cache_put(_SERVICE_PROBE_CACHE, cache_key, dict(result))
+    return result
 
 
 def _newest_mtime_under(path, max_entries=4000):
@@ -468,8 +593,14 @@ def _newest_mtime_under(path, max_entries=4000):
     return newest
 
 
-def _newest_build_artifact_ms(origin_root, project_name=None, deploy_cfg=None):
+def _newest_build_artifact_ms(origin_root, project_name=None, deploy_cfg=None, force_refresh=False):
     root = Path(origin_root)
+    extra_paths = tuple((deploy_cfg or {}).get("build_artifact_paths") or ())
+    cache_key = (str(root), project_name or "", extra_paths)
+    if not force_refresh:
+        hit, cached = _cache_get(_BUILD_MTIME_CACHE, cache_key, _BUILD_MTIME_TTL_S)
+        if hit:
+            return cached
     probe_paths = [
         root / "dist" / "server" / "index.js",
         root / "dist" / "web" / "index.html",
@@ -485,7 +616,7 @@ def _newest_build_artifact_ms(origin_root, project_name=None, deploy_cfg=None):
     if project_name:
         probe_paths.append(Path.home() / ".local" / "bin" / project_name)
     # Explicit artifact paths from deploy.json.
-    for extra in (deploy_cfg or {}).get("build_artifact_paths") or []:
+    for extra in extra_paths:
         candidate = Path(extra).expanduser()
         probe_paths.append(candidate if candidate.is_absolute() else root / candidate)
 
@@ -505,10 +636,11 @@ def _newest_build_artifact_ms(origin_root, project_name=None, deploy_cfg=None):
             mt = None
         if mt is not None:
             newest = mt if newest is None else max(newest, mt)
+    _cache_put(_BUILD_MTIME_CACHE, cache_key, newest)
     return newest
 
 
-def inspect_git_and_build(project_id, project_name, config_data, meta, loop_dir):
+def inspect_git_and_build(project_id, project_name, config_data, meta, loop_dir, force_refresh=False):
     ws = meta.get("workspace") if isinstance(meta.get("workspace"), dict) else None
     raw_root = config_data.get("root", "..")
     active_root = (loop_dir / raw_root).resolve()
@@ -524,6 +656,28 @@ def inspect_git_and_build(project_id, project_name, config_data, meta, loop_dir)
         target_branch = ""
         base_sha = ""
         pending_review_id = None
+
+    ws_verified = meta.get("workspace_verified") if isinstance(meta.get("workspace_verified"), dict) else None
+    git_cache_key = (
+        project_id,
+        workspace_mode,
+        str(active_root),
+        str(origin_root),
+        target_branch,
+        base_sha,
+        pending_review_id,
+        ws_verified.get("revision") if ws_verified else None,
+        ws_verified.get("base") if ws_verified else None,
+        _git_dir_fingerprint(active_root),
+        _git_dir_fingerprint(origin_root) if origin_root != active_root else None,
+        _safe_mtime_ns(loop_dir / "deploy.json"),
+        _safe_mtime_ns(loop_dir / ".runtime" / "deploys.jsonl"),
+        str(_services_json_path() or ""),
+    )
+    if not force_refresh:
+        hit, cached = _cache_get(_GIT_STATE_CACHE, git_cache_key, _GIT_STATE_TTL_S)
+        if hit:
+            return copy.deepcopy(cached)
 
     rc_b, out_b, _ = run_git(active_root, "symbolic-ref", "--short", "HEAD")
     branch = out_b.strip() if rc_b == 0 else ""
@@ -616,15 +770,15 @@ def inspect_git_and_build(project_id, project_name, config_data, meta, loop_dir)
 
     # Build/deploy drift against origin checkout.
     deploy_cfg, _ = deploy_engine.load_deploy_config(loop_dir)
-    build_mtime_ms = _newest_build_artifact_ms(origin_root, project_name, deploy_cfg)
+    build_mtime_ms = _newest_build_artifact_ms(origin_root, project_name, deploy_cfg, force_refresh=force_refresh)
     svc_match = _match_service_for_project(project_id, project_name)
     svc_info = None
     if svc_match:
         st = svc_match.get("status") or {}
         if st.get("type") in {"systemd-user", "systemd-system"} and st.get("unit"):
-            svc_info = _probe_systemd_unit(st["type"], st["unit"])
+            svc_info = _probe_systemd_unit(st["type"], st["unit"], force_refresh=force_refresh)
         elif st.get("type") == "docker" and st.get("container"):
-            svc_info = _probe_docker_container(st["container"])
+            svc_info = _probe_docker_container(st["container"], force_refresh=force_refresh)
         if svc_info:
             svc_info["url"] = svc_match.get("url")
             svc_info["title"] = svc_match.get("title")
@@ -660,7 +814,7 @@ def inspect_git_and_build(project_id, project_name, config_data, meta, loop_dir)
         origin_root, origin_head, svc_info["started_ms"] if svc_info else None,
     )
 
-    return {
+    result = {
         "workspace_mode": workspace_mode,
         "active_root": str(active_root),
         "origin_root": str(origin_root),
@@ -690,6 +844,8 @@ def inspect_git_and_build(project_id, project_name, config_data, meta, loop_dir)
             "commits_since_service_start": origin_commits_since_start,
         },
     }
+    _cache_put(_GIT_STATE_CACHE, git_cache_key, copy.deepcopy(result))
+    return result
 
 
 def read_project_summary(proj):
@@ -754,14 +910,27 @@ def read_project_summary(proj):
         # Count against the live origin target branch HEAD, never a stale stored base.
         target_branch = ws.get("target_branch") or "main"
         origin_root = Path(ws["origin"])
-        rc_oh, out_oh, _ = run_git(origin_root, "rev-parse", f"refs/heads/{target_branch}")
-        if rc_oh != 0:
-            rc_oh, out_oh, _ = run_git(origin_root, "rev-parse", "HEAD")
-        origin_head = out_oh.strip() if rc_oh == 0 else ""
-        if origin_head:
-            rc_c, out_c, _ = run_git(Path(ws["path"]), "rev-list", "--count", f"{origin_head}..HEAD")
-            if rc_c == 0 and out_c.strip().isdigit():
-                worktree_ahead = int(out_c.strip())
+        wt_path = Path(ws["path"])
+        ahead_key = (
+            str(origin_root),
+            target_branch,
+            str(wt_path),
+            _git_dir_fingerprint(origin_root),
+            _git_dir_fingerprint(wt_path),
+        )
+        hit, cached_ahead = _cache_get(_SUMMARY_AHEAD_CACHE, ahead_key, _SUMMARY_AHEAD_TTL_S)
+        if hit:
+            worktree_ahead = cached_ahead
+        else:
+            rc_oh, out_oh, _ = run_git(origin_root, "rev-parse", f"refs/heads/{target_branch}")
+            if rc_oh != 0:
+                rc_oh, out_oh, _ = run_git(origin_root, "rev-parse", "HEAD")
+            origin_head = out_oh.strip() if rc_oh == 0 else ""
+            if origin_head:
+                rc_c, out_c, _ = run_git(wt_path, "rev-list", "--count", f"{origin_head}..HEAD")
+                if rc_c == 0 and out_c.strip().isdigit():
+                    worktree_ahead = int(out_c.strip())
+            _cache_put(_SUMMARY_AHEAD_CACHE, ahead_key, worktree_ahead)
 
     has_checks = bool(config_data.get("checks"))
     if restart_job and restart_job.get("state") in {"stopping", "starting"}:
@@ -1407,10 +1576,26 @@ def read_paginated_commits(proj, page=1, page_size=25, q=""):
 
     ws = meta.get("workspace") if isinstance(meta.get("workspace"), dict) else None
     active_root = (loop_dir / config_data.get("root", "..")).resolve()
+    origin_root = Path(ws["origin"]).resolve() if (ws and ws.get("origin")) else None
+    target_branch = (ws.get("target_branch") or "main") if ws else ""
+    commits_key = (
+        str(active_root),
+        str(origin_root) if origin_root else "",
+        target_branch,
+        _git_dir_fingerprint(active_root),
+        _git_dir_fingerprint(origin_root) if origin_root and origin_root != active_root else None,
+        page,
+        page_size,
+        q_norm,
+    )
+    hit, cached = _cache_get(_COMMITS_CACHE, commits_key, _COMMITS_TTL_S)
+    if hit:
+        out = copy.deepcopy(cached)
+        out["server_now"] = now_ms()
+        return out
+
     ahead_shas = set()
-    if ws and ws.get("origin"):
-        origin_root = Path(ws["origin"]).resolve()
-        target_branch = ws.get("target_branch") or "main"
+    if origin_root is not None:
         rc_oh, out_oh, _ = run_git(origin_root, "rev-parse", f"refs/heads/{target_branch}")
         if rc_oh != 0:
             rc_oh, out_oh, _ = run_git(origin_root, "rev-parse", "HEAD")
@@ -1448,7 +1633,7 @@ def read_paginated_commits(proj, page=1, page_size=25, q=""):
                         "subject": subject,
                         "unintegrated": sha in ahead_shas,
                     })
-    return {
+    result = {
         "commits": commits,
         "total": total,
         "page": page,
@@ -1457,6 +1642,8 @@ def read_paginated_commits(proj, page=1, page_size=25, q=""):
         "q": q_norm,
         "server_now": now_ms(),
     }
+    _cache_put(_COMMITS_CACHE, commits_key, copy.deepcopy(result))
+    return result
 
 
 def _slice_lines(raw_lines, name, mtime_ms=None, size_bytes=None, max_lines=500, offset=0, q=""):
@@ -1500,10 +1687,13 @@ def _empty_log_slice(name=""):
 
 
 def _slice_log_file(path, max_lines=500, offset=0, q=""):
-    if not path or not path.is_file():
+    if not path or not _safe_is_file(path):
         return _empty_log_slice(path.name if path else "")
-    st = path.stat()
-    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    try:
+        st = path.stat()
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return _empty_log_slice(path.name)
     return _slice_lines(raw_lines, path.name, int(st.st_mtime * 1000), st.st_size, max_lines, offset, q)
 
 
@@ -1586,22 +1776,26 @@ def read_project_logs(proj, max_lines=500, source="", file_name="", offset=0, q=
     logs_dir = runtime / "logs"
 
     phase_files = []
-    if logs_dir.is_dir():
-        candidates = sorted(
-            (p for p in logs_dir.iterdir() if p.is_file() and p.suffix == ".log"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for p in candidates[:50]:
-            try:
-                st = p.stat()
-                phase_files.append({
-                    "name": p.name,
-                    "mtime_ms": int(st.st_mtime * 1000),
-                    "size_bytes": st.st_size,
-                })
-            except OSError:
-                continue
+    if _safe_is_dir(logs_dir):
+        sized = []
+        try:
+            for p in logs_dir.iterdir():
+                if not _safe_is_file(p) or p.suffix != ".log":
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                sized.append((st.st_mtime, p, st))
+        except OSError:
+            sized = []
+        sized.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, p, st in sized[:50]:
+            phase_files.append({
+                "name": p.name,
+                "mtime_ms": int(st.st_mtime * 1000),
+                "size_bytes": st.st_size,
+            })
 
     chosen_worker = None
     if file_name and LOG_FILE_RE.match(file_name):
@@ -1667,7 +1861,9 @@ def read_project_deploy(proj, force_refresh=False):
         finally:
             conn.close()
     active = read_active_controller(loop_dir)
-    git_info = inspect_git_and_build(proj["id"], proj["name"], config_data, meta, loop_dir)
+    git_info = inspect_git_and_build(
+        proj["id"], proj["name"], config_data, meta, loop_dir, force_refresh=force_refresh,
+    )
     return deploy_engine.preflight(proj, git_info, meta, active, force_refresh=force_refresh)
 
 
@@ -1720,6 +1916,276 @@ def run_loop_cli(loop_dir, *cli_args, timeout=45):
         return 124, "", f"CLI timed out after {timeout}s"
     except OSError as exc:
         return 1, "", str(exc)
+
+
+# DeepSeek API pricing: peak (2x) Monday-Friday 01:00-04:00 and 06:00-10:00 UTC;
+# every other hour, all weekend, and Chinese public holidays are off-peak (0.5x).
+# Only UTC is evaluated so daylight saving never shifts the windows.
+DEEPSEEK_PEAK_WINDOWS_UTC = ((1, 4), (6, 10))
+# Chinese public holidays in China Standard Time that DeepSeek bills off-peak.
+# Extend this static table yearly from the State Council holiday notice; the
+# guard makes no network call.
+DEEPSEEK_HOLIDAY_DATES = frozenset({
+    # 2027: State Council notice 国办发明电〔2026〕10号
+    (2027, 1, 1), (2027, 1, 2), (2027, 1, 3),
+    (2027, 2, 5), (2027, 2, 6), (2027, 2, 7), (2027, 2, 8), (2027, 2, 9),
+    (2027, 2, 10), (2027, 2, 11), (2027, 2, 12), (2027, 2, 13),
+    (2027, 4, 3), (2027, 4, 4), (2027, 4, 5),
+    (2027, 5, 1), (2027, 5, 2), (2027, 5, 3), (2027, 5, 4), (2027, 5, 5),
+    (2027, 6, 9),
+    (2027, 9, 15),
+    (2027, 10, 1), (2027, 10, 2), (2027, 10, 3), (2027, 10, 4),
+    (2027, 10, 5), (2027, 10, 6), (2027, 10, 7),
+})
+DEEPSEEK_PRE_PEAK_MS = 300_000
+DEEPSEEK_GUARD_RESUME_BACKOFF_MS = 60_000
+DEEPSEEK_GUARD_TICK_S = 10.0
+DEEPSEEK_GUARD_STATE_ENV = "STEADYLOOP_DEEPSEEK_GUARD_STATE"
+_DEEPSEEK_GUARD_LOCK = threading.Lock()
+
+
+def _deepseek_peak_intervals(day):
+    if day.weekday() >= 5 or (day.year, day.month, day.day) in DEEPSEEK_HOLIDAY_DATES:
+        return []
+    midnight_ms = calendar.timegm(day.timetuple()) * 1000
+    return [
+        (midnight_ms + start_hour * 3_600_000, midnight_ms + end_hour * 3_600_000)
+        for start_hour, end_hour in DEEPSEEK_PEAK_WINDOWS_UTC
+    ]
+
+
+def deepseek_peak_status(now_ms_value):
+    """Return peak flag plus the epoch ms where the next peak/off-peak flip happens."""
+    now_value = int(now_ms_value)
+    day = datetime.fromtimestamp(now_value / 1000, tz=timezone.utc).date()
+    for offset in range(0, 400):
+        for start_ms, end_ms in _deepseek_peak_intervals(day + timedelta(days=offset)):
+            if start_ms <= now_value < end_ms:
+                return {"peak": True, "next_change_ms": end_ms}
+            if now_value < start_ms:
+                return {"peak": False, "next_change_ms": start_ms}
+    raise ValueError(f"no DeepSeek peak boundary found after {now_value}")
+
+
+def deepseek_guard_state_path():
+    override = os.environ.get(DEEPSEEK_GUARD_STATE_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".local" / "state" / "steadyloop-web" / "deepseek-guard.json"
+
+
+def _deepseek_guard_default_state():
+    return {"enabled": True, "paused": {}, "last_modes": {}, "windows": {}}
+
+
+def read_deepseek_guard_state():
+    state = _deepseek_guard_default_state()
+    try:
+        raw = json.loads(deepseek_guard_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return state
+    if not isinstance(raw, dict):
+        return state
+    state["enabled"] = bool(raw.get("enabled", True))
+    paused = raw.get("paused")
+    if isinstance(paused, dict):
+        for pid, entry in paused.items():
+            if isinstance(pid, str) and isinstance(entry, dict):
+                since = entry.get("since_ms")
+                state["paused"][pid] = {
+                    "since_ms": int(since) if isinstance(since, (int, float)) else 0,
+                    "mode": "once" if entry.get("mode") == "once" else "watch",
+                }
+    last_modes = raw.get("last_modes")
+    if isinstance(last_modes, dict):
+        for pid, mode in last_modes.items():
+            if isinstance(pid, str) and mode in {"watch", "once"}:
+                state["last_modes"][pid] = mode
+    windows = raw.get("windows")
+    if isinstance(windows, dict):
+        for pid, win in windows.items():
+            if not isinstance(pid, str) or not isinstance(win, dict):
+                continue
+            clean = {
+                key: int(value)
+                for key, value in win.items()
+                if key in {"pre_peak", "stop_now", "resume_fail"} and isinstance(value, (int, float))
+            }
+            if clean:
+                state["windows"][pid] = clean
+    return state
+
+
+def write_deepseek_guard_state(state):
+    path = deepseek_guard_state_path()
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+    except OSError:
+        pass
+    payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    tmp = path.with_name(f".{path.name}-{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def deepseek_guard_status(now_value=None):
+    current_ms = now_ms() if now_value is None else int(now_value)
+    status = deepseek_peak_status(current_ms)
+    state = read_deepseek_guard_state()
+    return {
+        "now_ms": current_ms,
+        "peak": status["peak"],
+        "next_change_ms": status["next_change_ms"],
+        "guard_enabled": state["enabled"],
+        "paused": sorted(state["paused"].keys()),
+    }
+
+
+def record_deepseek_last_mode(project_id, mode):
+    if mode not in {"watch", "once"}:
+        return
+    with _DEEPSEEK_GUARD_LOCK:
+        state = read_deepseek_guard_state()
+        if state["last_modes"].get(project_id) == mode:
+            return
+        state["last_modes"][project_id] = mode
+        try:
+            write_deepseek_guard_state(state)
+        except OSError:
+            pass
+
+
+def deepseek_guard_plan(now_ms_value, projects, state):
+    """Decide guard actions from state alone; no subprocesses or file access."""
+    if not state.get("enabled", True):
+        return []
+    current_ms = int(now_ms_value)
+    status = deepseek_peak_status(current_ms)
+    peak = status["peak"]
+    next_change_ms = status["next_change_ms"]
+    pre_peak = (not peak) and (next_change_ms - current_ms) <= DEEPSEEK_PRE_PEAK_MS
+    paused = state.get("paused") or {}
+    windows = state.get("windows") or {}
+    last_modes = state.get("last_modes") or {}
+    actions = []
+    for proj in projects:
+        pid = proj["id"]
+        active = bool(proj.get("active"))
+        win = windows.get(pid) or {}
+        if peak or pre_peak:
+            if not active:
+                continue
+            marker = "stop_now" if peak else "pre_peak"
+            if win.get(marker) == next_change_ms:
+                continue
+            mode = last_modes.get(pid) if last_modes.get(pid) in {"watch", "once"} else "watch"
+            actions.append({
+                "action": marker,
+                "project_id": pid,
+                "loop_dir": proj["loop_dir"],
+                "args": ["stop", "--now"] if peak else ["stop"],
+                "timeout": 20,
+                "window_ms": next_change_ms,
+                "paused_entry": {"since_ms": current_ms, "mode": mode},
+            })
+            continue
+        entry = paused.get(pid)
+        if active or not isinstance(entry, dict):
+            continue
+        fail_ms = int(win.get("resume_fail") or 0)
+        if fail_ms and (current_ms - fail_ms) < DEEPSEEK_GUARD_RESUME_BACKOFF_MS:
+            continue
+        mode = entry.get("mode") if entry.get("mode") in {"watch", "once"} else "watch"
+        actions.append({
+            "action": "resume",
+            "project_id": pid,
+            "loop_dir": proj["loop_dir"],
+            "args": ["start"] if mode == "once" else ["start", "--watch"],
+            "timeout": 30,
+            "mode": mode,
+        })
+    return actions
+
+
+def deepseek_guard_apply(state, action, ok, now_ms_value):
+    """Record one executed guard action into the in-memory state dict."""
+    pid = action["project_id"]
+    kind = action["action"]
+    win = state.setdefault("windows", {}).setdefault(pid, {})
+    if kind == "resume":
+        if ok:
+            state.setdefault("paused", {}).pop(pid, None)
+            win.pop("resume_fail", None)
+        else:
+            win["resume_fail"] = int(now_ms_value)
+        return
+    win[kind] = int(action["window_ms"])
+    entry = action.get("paused_entry")
+    if entry:
+        state.setdefault("paused", {}).setdefault(pid, dict(entry))
+
+
+def deepseek_guard_tick(now_ms_value=None):
+    """One guard pass: stop active controllers at peak, resume paused ones off-peak."""
+    with _DEEPSEEK_GUARD_LOCK:
+        state = read_deepseek_guard_state()
+        if not state["enabled"]:
+            return []
+    projects = [
+        {
+            "id": pid,
+            "loop_dir": proj["loop_dir"],
+            "active": bool(read_active_controller(proj["loop_dir"])),
+        }
+        for pid, proj in discover_projects().items()
+    ]
+    current_ms = now_ms() if now_ms_value is None else int(now_ms_value)
+    actions = deepseek_guard_plan(current_ms, projects, state)
+    executed = []
+    for action in actions:
+        rc, out, err = run_loop_cli(action["loop_dir"], *action["args"], timeout=action["timeout"])
+        with _DEEPSEEK_GUARD_LOCK:
+            latest = read_deepseek_guard_state()
+            deepseek_guard_apply(latest, action, rc == 0, now_ms())
+            try:
+                write_deepseek_guard_state(latest)
+            except OSError as exc:
+                sys.stderr.write(f"[steadyloop-web] deepseek guard state write failed: {exc}\n")
+                sys.stderr.flush()
+        if rc != 0:
+            sys.stdout.write(
+                f"[steadyloop-web] deepseek guard {action['action']} failed for "
+                f"{action['project_id']}: {err or out}\n"
+            )
+            sys.stdout.flush()
+        executed.append({**action, "ok": rc == 0})
+    return executed
+
+
+def start_deepseek_guard_thread():
+    def _loop():
+        while True:
+            try:
+                deepseek_guard_tick()
+            except Exception:  # noqa: BLE001 - the guard thread must never take the server down
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
+            time.sleep(DEEPSEEK_GUARD_TICK_S)
+
+    thread = threading.Thread(target=_loop, name="steadyloop-deepseek-guard", daemon=True)
+    thread.start()
+    return thread
 
 
 def read_service_status(proj):
@@ -1787,6 +2253,7 @@ def control_service(proj, action):
             "error": out or f"Service {action} failed (exit {res.returncode})",
             "command": cmd,
         }
+    invalidate_caches()
     updated = read_service_status(proj)
     return HTTPStatus.OK, {
         "ok": True,
@@ -2342,29 +2809,57 @@ def _graceful_restart_worker(project_id, loop_dir, watch=True):
         _set("error", f"Restart failed: {exc}", finished=True)
 
 
+class CockpitHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def make_handler(scan_roots=None):
     class SteadyLoopWebHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 15
 
         def log_message(self, format, *args):
             sys.stdout.write(f"[steadyloop-web] {self.address_string()} - {format % args}\n")
             sys.stdout.flush()
 
         def _send_bytes(self, status, body, content_type, *, cache_control="no-store", clear_cache=False, head_only=False):
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", cache_control)
-            self.send_header("X-Content-Type-Options", "nosniff")
-            if clear_cache:
-                self.send_header("Clear-Site-Data", '"cache"')
-            self.end_headers()
-            if not head_only:
-                self.wfile.write(body)
+            self._response_started = True
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", cache_control)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if clear_cache:
+                    self.send_header("Clear-Site-Data", '"cache"')
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
 
         def _send_json(self, status, payload, *, head_only=False):
             body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
             self._send_bytes(status, body, "application/json; charset=utf-8", cache_control="no-store", head_only=head_only)
+
+        def _dispatch_safe(self, fn, *, head_only=False):
+            self._response_started = False
+            try:
+                fn()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
+            except Exception as exc:  # noqa: BLE001 - prevent raw socket drops (502) on unexpected handler errors
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
+                self.close_connection = True
+                if not getattr(self, "_response_started", False):
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"ok": False, "error": f"Internal server error: {exc}"},
+                        head_only=head_only,
+                    )
 
         def _check_origin(self):
             origin = self.headers.get("Origin")
@@ -2390,7 +2885,10 @@ def make_handler(scan_roots=None):
         def _get_project(self, project_id):
             if not SLUG_RE.match(project_id):
                 return None
-            return discover_projects(scan_roots).get(project_id)
+            proj = discover_projects(scan_roots).get(project_id)
+            if proj is None:
+                proj = discover_projects(scan_roots, force_refresh=True).get(project_id)
+            return proj
 
         def _serve_shell(self, head_only=False):
             html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
@@ -2460,6 +2958,10 @@ def make_handler(scan_roots=None):
 
             if path == "/api/install/repos":
                 self._send_json(HTTPStatus.OK, read_installable_repos(scan_roots), head_only=head_only)
+                return
+
+            if path == "/api/deepseek/peak":
+                self._send_json(HTTPStatus.OK, deepseek_guard_status(), head_only=head_only)
                 return
 
             parts = [unquote(seg) for seg in path.strip("/").split("/") if seg]
@@ -2563,12 +3065,21 @@ def make_handler(scan_roots=None):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"}, head_only=head_only)
 
         def do_GET(self):
-            self._handle_get_or_head(head_only=False)
+            self._dispatch_safe(lambda: self._handle_get_or_head(head_only=False), head_only=False)
 
         def do_HEAD(self):
-            self._handle_get_or_head(head_only=True)
+            self._dispatch_safe(lambda: self._handle_get_or_head(head_only=True), head_only=True)
 
         def do_POST(self):
+            self._dispatch_safe(self._handle_post_with_invalidation, head_only=False)
+
+        def _handle_post_with_invalidation(self):
+            try:
+                self._handle_post()
+            finally:
+                invalidate_caches()
+
+        def _handle_post(self):
             if not self._check_origin():
                 self.close_connection = True
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-origin write refused"})
@@ -2585,6 +3096,17 @@ def make_handler(scan_roots=None):
                 status, payload = perform_install(body)
                 self._send_json(status, payload)
                 return
+            if len(parts) == 3 and parts[0] == "api" and parts[1] == "deepseek" and parts[2] == "guard":
+                enabled = body.get("enabled")
+                if not isinstance(enabled, bool):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "enabled must be true or false"})
+                    return
+                with _DEEPSEEK_GUARD_LOCK:
+                    guard_state = read_deepseek_guard_state()
+                    guard_state["enabled"] = enabled
+                    write_deepseek_guard_state(guard_state)
+                self._send_json(HTTPStatus.OK, deepseek_guard_status())
+                return
             if len(parts) < 4 or parts[0] != "api" or parts[1] != "projects":
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
@@ -2598,8 +3120,12 @@ def make_handler(scan_roots=None):
                 action = str(body.get("action", "")).strip()
                 if action == "start":
                     rc, out, err = run_loop_cli(loop_dir, "start", "--watch", timeout=30)
+                    if rc == 0:
+                        record_deepseek_last_mode(proj["id"], "watch")
                 elif action == "start_once":
                     rc, out, err = run_loop_cli(loop_dir, "start", timeout=30)
+                    if rc == 0:
+                        record_deepseek_last_mode(proj["id"], "once")
                 elif action == "pause":
                     rc, out, err = run_loop_cli(loop_dir, "stop", timeout=20)
                 elif action == "stop_now":
@@ -2814,8 +3340,8 @@ def main():
     parser.add_argument("--host", default=os.environ.get("STEADYLOOP_WEB_HOST", DEFAULT_HOST))
     parser.add_argument("--port", type=int, default=int(os.environ.get("STEADYLOOP_WEB_PORT", str(DEFAULT_PORT))))
     args = parser.parse_args()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler())
-    server.daemon_threads = True
+    server = CockpitHTTPServer((args.host, args.port), make_handler())
+    start_deepseek_guard_thread()
     stamp = compute_build_stamp()
     print(f"SteadyLoop Web Cockpit {master_version()} (build {stamp}) listening on http://{args.host}:{args.port}", flush=True)
     try:

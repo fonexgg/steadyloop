@@ -7,6 +7,39 @@ Every entry was observed on the sealed master. Test counts come from
 deterministic CLI worker stand-ins over real Git repositories, so a green suite
 proves controller behavior, not that a specific model follows the protocol.
 
+## Release 3.1.8 (23.12.2026)
+
+Web Cockpit-only release: no controller module (`run.py`, `runner.py`, `state.py`,
+`protocol.py`, `agents.py`, `workspace.py`, `prompts.md`) changed, so installed
+project copies keep working and upgrading is optional.
+
+- Added a DeepSeek peak pricing check and automatic guard. Peak rates apply
+  Monday-Friday 01:00-04:00 and 06:00-10:00 UTC, excluding Chinese public
+  holidays shipped as a static year table; evaluation is pure UTC so daylight
+  saving never shifts the windows. `GET /api/deepseek/peak` reports `now_ms`,
+  `peak`, `next_change_ms`, `guard_enabled` and paused project ids;
+  `POST /api/deepseek/guard` persists the on/off toggle in
+  `~/.local/state/steadyloop-web/deepseek-guard.json` (directory 0700, atomic
+  write), overridable with `STEADYLOOP_DEEPSEEK_GUARD_STATE`.
+- A single daemon guard thread ticks every 10 s, sends a graceful `run.py stop`
+  five minutes before each peak window, `run.py stop --now` once per peak window
+  while a controller is still active, and resumes paused projects after the peak
+  with `run.py start --watch` (or plain `start` after a one-shot start). It never
+  edits `.runtime` files or project state. The decision is a pure function
+  (`deepseek_guard_plan`) covered without subprocesses.
+- Frontend: `DeepSeek check` topbar toggle (`aria-pressed`) shows a red peak
+  countdown or green off-peak countdown computed client-side from the server
+  payload, neutral when disabled; contrast uses the existing theme tokens.
+- Also includes the earlier interrupted Cockpit resilience work: TTL caches for
+  discovery, git-state, service and build-artifact probes, a 64-slot listen
+  backlog with a 15 s handler socket timeout and per-request exception guard,
+  plus a 10 s client fetch timeout and render-signature skips in `app.js`.
+- Verification on the sealed master: `python3 -B -m unittest discover -s tests -q`
+  passed 232 tests; `python3 -B -m unittest -v web/test_web.py` passed 23 tests;
+  `python3 -B run.py doctor` reports `SteadyLoop 3.1.8` with
+  `sealed template: 50 files verified` and `run.py version --json` lists zero
+  modified files.
+
 ## Release 3.1.7 (22.12.2026)
 
 Documentation-only alignment and accuracy pass. No controller code, tests, or Web

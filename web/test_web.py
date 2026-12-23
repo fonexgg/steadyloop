@@ -1,6 +1,7 @@
 """Unit and HTTP integration tests for SteadyLoop Web Cockpit."""
 
 from http.client import HTTPConnection
+import calendar
 import json
 import os
 from pathlib import Path
@@ -847,6 +848,206 @@ class SteadyLoopWebTests(unittest.TestCase):
         self.assertTrue(any("after rollback" in n for n in step_names), step_names)
         self.assertEqual((self.base / "restart-count.txt").read_text(encoding="utf-8"), "2")
         self.assertIsNone(ISO_DATE_RE.search(json.dumps(job)))
+
+    def test_deepseek_peak_and_guard_endpoints(self):
+        state_path = self.base / "guard-state" / "deepseek-guard.json"
+        env_patch = mock.patch.dict(os.environ, {"STEADYLOOP_DEEPSEEK_GUARD_STATE": str(state_path)})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        st, hdrs, raw = self._req("GET", "/api/deepseek/peak")
+        self.assertEqual(st, 200, raw.decode("utf-8"))
+        self.assertEqual(hdrs["cache-control"], "no-store")
+        self.assertIsNone(ISO_DATE_RE.search(raw.decode("utf-8")))
+        payload = json.loads(raw)
+        self.assertTrue(payload["guard_enabled"])
+        self.assertEqual(payload["paused"], [])
+        expected = web_server.deepseek_peak_status(payload["now_ms"])
+        self.assertEqual(payload["peak"], expected["peak"])
+        self.assertEqual(payload["next_change_ms"], expected["next_change_ms"])
+        self.assertGreater(payload["next_change_ms"], payload["now_ms"])
+
+        st_off, _, raw_off = self._req("POST", "/api/deepseek/guard", body={"enabled": False})
+        self.assertEqual(st_off, 200, raw_off.decode("utf-8"))
+        self.assertFalse(json.loads(raw_off)["guard_enabled"])
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertIs(saved["enabled"], False)
+        self.assertEqual(state_path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(web_server.read_deepseek_guard_state()["enabled"])
+
+        st_bad, _, _ = self._req("POST", "/api/deepseek/guard", body={"enabled": "no"})
+        self.assertEqual(st_bad, 400)
+
+        saved["paused"] = {
+            "zeta": {"since_ms": 1000, "mode": "once"},
+            "alpha": {"since_ms": 2000, "mode": "watch"},
+        }
+        state_path.write_text(json.dumps(saved), encoding="utf-8")
+        st_get, _, raw_get = self._req("GET", "/api/deepseek/peak")
+        self.assertEqual(st_get, 200)
+        got = json.loads(raw_get)
+        self.assertFalse(got["guard_enabled"])
+        self.assertEqual(got["paused"], ["alpha", "zeta"])
+
+        st_on, _, raw_on = self._req("POST", "/api/deepseek/guard", body={"enabled": True})
+        self.assertEqual(st_on, 200, raw_on.decode("utf-8"))
+        on = json.loads(raw_on)
+        self.assertTrue(on["guard_enabled"])
+        self.assertEqual(on["paused"], ["alpha", "zeta"])
+        self.assertTrue(json.loads(state_path.read_text(encoding="utf-8"))["enabled"])
+
+
+def _utc_ms(year, month, day, hour=0, minute=0, second=0, ms=0):
+    return calendar.timegm((year, month, day, hour, minute, second)) * 1000 + ms
+
+
+class DeepSeekPeakStatusTests(unittest.TestCase):
+    def test_weekday_window_edges(self):
+        day = (2027, 5, 6)  # Thursday, not a Chinese holiday
+        cases = [
+            (_utc_ms(*day, 0, 59, 59, 999), False, _utc_ms(*day, 1, 0, 0)),
+            (_utc_ms(*day, 1, 0, 0), True, _utc_ms(*day, 4, 0, 0)),
+            (_utc_ms(*day, 3, 59, 59, 999), True, _utc_ms(*day, 4, 0, 0)),
+            (_utc_ms(*day, 4, 0, 0), False, _utc_ms(*day, 6, 0, 0)),
+            (_utc_ms(*day, 5, 59, 59, 999), False, _utc_ms(*day, 6, 0, 0)),
+            (_utc_ms(*day, 6, 0, 0), True, _utc_ms(*day, 10, 0, 0)),
+            (_utc_ms(*day, 9, 59, 59, 999), True, _utc_ms(*day, 10, 0, 0)),
+            (_utc_ms(*day, 10, 0, 0), False, _utc_ms(2027, 5, 7, 1, 0, 0)),
+        ]
+        for now, peak, next_change in cases:
+            with self.subTest(now=now):
+                self.assertEqual(
+                    web_server.deepseek_peak_status(now),
+                    {"peak": peak, "next_change_ms": next_change},
+                )
+
+    def test_weekend_and_friday_to_monday(self):
+        status = web_server.deepseek_peak_status(_utc_ms(2027, 5, 8, 2, 0, 0))  # Saturday
+        self.assertEqual(status, {"peak": False, "next_change_ms": _utc_ms(2027, 5, 10, 1, 0, 0)})
+        friday_close = web_server.deepseek_peak_status(_utc_ms(2027, 5, 7, 10, 0, 0))
+        self.assertEqual(friday_close, {"peak": False, "next_change_ms": _utc_ms(2027, 5, 10, 1, 0, 0)})
+        friday_peak = web_server.deepseek_peak_status(_utc_ms(2027, 5, 7, 9, 59, 59, 999))
+        self.assertEqual(friday_peak, {"peak": True, "next_change_ms": _utc_ms(2027, 5, 7, 10, 0, 0)})
+
+    def test_holiday_is_off_peak_all_day_and_skips_to_next_weekday(self):
+        # May 4 and May 5 are 2027 Chinese public holidays (Tuesday/Wednesday).
+        status = web_server.deepseek_peak_status(_utc_ms(2027, 5, 4, 2, 0, 0))
+        self.assertEqual(status, {"peak": False, "next_change_ms": _utc_ms(2027, 5, 6, 1, 0, 0)})
+        # New Year holiday runs into a weekend; next peak is Monday 01:00 UTC.
+        new_year = web_server.deepseek_peak_status(_utc_ms(2027, 1, 1, 2, 0, 0))
+        self.assertEqual(new_year, {"peak": False, "next_change_ms": _utc_ms(2027, 1, 4, 1, 0, 0)})
+
+
+class DeepSeekGuardPlanTests(unittest.TestCase):
+    def _state(self, **overrides):
+        state = {"enabled": True, "paused": {}, "last_modes": {}, "windows": {}}
+        state.update(overrides)
+        return state
+
+    def _projects(self, active=True):
+        return [{"id": "demo-app", "loop_dir": Path("/tmp/demo-app/loop"), "active": active}]
+
+    def test_no_action_far_from_peak(self):
+        state = self._state()
+        self.assertEqual(web_server.deepseek_guard_plan(_utc_ms(2027, 5, 6, 12, 0, 0), self._projects(True), state), [])
+        self.assertEqual(web_server.deepseek_guard_plan(_utc_ms(2027, 5, 6, 12, 0, 0), self._projects(False), state), [])
+
+    def test_graceful_stop_only_once_before_peak(self):
+        just_before = _utc_ms(2027, 5, 6, 0, 54, 59, 999)
+        self.assertEqual(web_server.deepseek_guard_plan(just_before, self._projects(True), self._state()), [])
+        now = _utc_ms(2027, 5, 6, 0, 58, 0)
+        state = self._state()
+        actions = web_server.deepseek_guard_plan(now, self._projects(True), state)
+        self.assertEqual(len(actions), 1)
+        action = actions[0]
+        self.assertEqual(action["action"], "pre_peak")
+        self.assertEqual(action["args"], ["stop"])
+        self.assertEqual(action["timeout"], 20)
+        self.assertEqual(action["window_ms"], _utc_ms(2027, 5, 6, 1, 0, 0))
+        self.assertEqual(action["paused_entry"], {"since_ms": now, "mode": "watch"})
+        self.assertEqual(state["paused"], {})  # plan is pure
+
+        web_server.deepseek_guard_apply(state, action, True, now)
+        self.assertEqual(state["paused"]["demo-app"], {"since_ms": now, "mode": "watch"})
+        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(True), state), [])
+        # The next peak window gets its own single graceful stop.
+        later = _utc_ms(2027, 5, 6, 5, 58, 0)
+        later_actions = web_server.deepseek_guard_plan(later, self._projects(True), state)
+        self.assertEqual(len(later_actions), 1)
+        self.assertEqual(later_actions[0]["window_ms"], _utc_ms(2027, 5, 6, 6, 0, 0))
+
+        inactive = self._projects(False)
+        self.assertEqual(web_server.deepseek_guard_plan(now, inactive, self._state()), [])
+
+    def test_stop_now_once_at_or_after_peak_start(self):
+        now = _utc_ms(2027, 5, 6, 1, 0, 0)
+        state = self._state(last_modes={"demo-app": "once"})
+        actions = web_server.deepseek_guard_plan(now, self._projects(True), state)
+        self.assertEqual(len(actions), 1)
+        action = actions[0]
+        self.assertEqual(action["action"], "stop_now")
+        self.assertEqual(action["args"], ["stop", "--now"])
+        self.assertEqual(action["paused_entry"], {"since_ms": now, "mode": "once"})
+
+        web_server.deepseek_guard_apply(state, action, True, now)
+        self.assertEqual(state["paused"]["demo-app"], {"since_ms": now, "mode": "once"})
+        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(True), state), [])
+        mid_window = _utc_ms(2027, 5, 6, 2, 30, 0)
+        self.assertEqual(web_server.deepseek_guard_plan(mid_window, self._projects(True), state), [])
+        # A still-active controller in the next peak window is stopped once more.
+        next_window = _utc_ms(2027, 5, 6, 6, 30, 0)
+        self.assertEqual(len(web_server.deepseek_guard_plan(next_window, self._projects(True), state)), 1)
+
+    def test_resume_only_paused_inactive_projects_off_peak(self):
+        now = _utc_ms(2027, 5, 6, 4, 30, 0)  # off-peak, next peak is 06:00 UTC
+        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(False), self._state()), [])
+
+        paused_once = self._state(paused={"demo-app": {"since_ms": 1, "mode": "once"}})
+        actions = web_server.deepseek_guard_plan(now, self._projects(False), paused_once)
+        self.assertEqual([(a["action"], a["args"], a["timeout"]) for a in actions], [("resume", ["start"], 30)])
+
+        paused_watch = self._state(paused={"demo-app": {"since_ms": 1, "mode": "watch"}})
+        actions_watch = web_server.deepseek_guard_plan(now, self._projects(False), paused_watch)
+        self.assertEqual(actions_watch[0]["args"], ["start", "--watch"])
+
+        # Paused but still active, or not paused at all: nothing happens.
+        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(True), paused_watch), [])
+        other = self._state(paused={"other-app": {"since_ms": 1, "mode": "watch"}})
+        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(False), other), [])
+        # Disabled guard performs no actions at all.
+        disabled = self._state(enabled=False, paused={"demo-app": {"since_ms": 1, "mode": "watch"}})
+        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(False), disabled), [])
+
+    def test_no_resume_inside_pre_peak_window_and_resume_failure_backoff(self):
+        near_peak = _utc_ms(2027, 5, 6, 5, 57, 0)
+        state = self._state(paused={"demo-app": {"since_ms": 1, "mode": "watch"}})
+        self.assertEqual(web_server.deepseek_guard_plan(near_peak, self._projects(False), state), [])
+
+        now = _utc_ms(2027, 5, 6, 4, 30, 0)
+        action = web_server.deepseek_guard_plan(now, self._projects(False), state)[0]
+        web_server.deepseek_guard_apply(state, action, False, now)
+        self.assertIn("demo-app", state["paused"])
+        self.assertEqual(web_server.deepseek_guard_plan(now + 10_000, self._projects(False), state), [])
+        self.assertEqual(len(web_server.deepseek_guard_plan(now + 61_000, self._projects(False), state)), 1)
+
+        ok_action = web_server.deepseek_guard_plan(now + 61_000, self._projects(False), state)[0]
+        web_server.deepseek_guard_apply(state, ok_action, True, now + 61_000)
+        self.assertNotIn("demo-app", state["paused"])
+
+    def test_last_modes_persist_and_seed_paused_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state" / "deepseek-guard.json"
+            env_patch = mock.patch.dict(os.environ, {"STEADYLOOP_DEEPSEEK_GUARD_STATE": str(state_path)})
+            env_patch.start()
+            self.addCleanup(env_patch.stop)
+
+            self.assertEqual(web_server.read_deepseek_guard_state()["enabled"], True)
+            web_server.record_deepseek_last_mode("demo-app", "once")
+            state = web_server.read_deepseek_guard_state()
+            self.assertEqual(state["last_modes"], {"demo-app": "once"})
+            actions = web_server.deepseek_guard_plan(_utc_ms(2027, 5, 6, 2, 0, 0), self._projects(True), state)
+            self.assertEqual(actions[0]["paused_entry"]["mode"], "once")
 
 
 if __name__ == "__main__":

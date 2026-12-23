@@ -13,11 +13,26 @@ const state = {
   busyAction: false,
   busyDeploy: false,
   pollInFlight: false,
+  lastPollStartMs: 0,
   reqSeq: { selected: 0, tab: 0, commits: 0 },
   deploySig: "",
+  renderSigs: {
+    projects: "",
+    banners: "",
+    live: "",
+    tabCounts: "",
+    tabBody: "",
+    git: "",
+    commits: "",
+    config: "",
+  },
   reconcilePreview: null,
   installData: null,
   pollTimer: null,
+  deepseekTimer: null,
+  deepseek: null,
+  deepseekLabel: "",
+  deepseekBusy: false,
   drawerMode: null, // "item" | "commit" | "deploy" | "reconcile" | "doctor" | null
   lastTriggerEl: null,
   // Per-view paginated query state & cached server responses
@@ -161,12 +176,44 @@ function reportError(message) {
   showAlert("error", message);
 }
 
+function stableSig(value) {
+  return JSON.stringify(value, (k, v) => (k === "server_now" ? undefined : v));
+}
+
+function resetRenderSigs() {
+  state.renderSigs.banners = "";
+  state.renderSigs.live = "";
+  state.renderSigs.tabCounts = "";
+  state.renderSigs.tabBody = "";
+  state.renderSigs.git = "";
+  state.renderSigs.commits = "";
+  state.renderSigs.config = "";
+}
+
 async function apiFetch(url, options = {}) {
-  const res = await fetch(url, {
-    cache: "no-store",
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-    ...options,
-  });
+  const { timeoutMs = 10000, headers, signal: externalSignal, ...rest } = options;
+  const controller = !externalSignal && typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timer = null;
+  if (controller && timeoutMs > 0) {
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+  let res;
+  try {
+    res = await fetch(url, {
+      cache: "no-store",
+      headers: { "Content-Type": "application/json", ...(headers || {}) },
+      ...(controller ? { signal: controller.signal } : {}),
+      ...(externalSignal ? { signal: externalSignal } : {}),
+      ...rest,
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
   let payload = null;
   try {
     payload = await res.json();
@@ -200,9 +247,71 @@ function initTheme() {
   setTheme(saved);
 }
 
+function formatCountdown(ms) {
+  const totalMinutes = Math.max(0, Math.ceil(ms / 60000));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
+}
+
+function deepseekRemainingMs(ds) {
+  if (!ds || typeof ds.next_change_ms !== "number" || typeof ds.now_ms !== "number") return 0;
+  const elapsed = Date.now() - (ds.fetchedAtMs || Date.now());
+  return ds.next_change_ms - (ds.now_ms + elapsed);
+}
+
+function renderDeepSeek() {
+  const btn = $("btn-deepseek");
+  if (!btn) return;
+  const ds = state.deepseek;
+  if (!ds) return;
+  btn.setAttribute("aria-pressed", ds.guard_enabled ? "true" : "false");
+  let label;
+  let dsState;
+  if (!ds.guard_enabled) {
+    label = "DeepSeek check off";
+    dsState = "disabled";
+  } else {
+    const wait = formatCountdown(deepseekRemainingMs(ds));
+    if (ds.peak) {
+      label = `DeepSeek peak x2 - off-peak in ${wait}`;
+      dsState = "peak";
+    } else {
+      label = `DeepSeek off-peak x0.5 - peak in ${wait}`;
+      dsState = "offpeak";
+    }
+  }
+  btn.dataset.state = dsState;
+  if (label !== state.deepseekLabel) {
+    state.deepseekLabel = label;
+    btn.textContent = label;
+  }
+}
+
+async function toggleDeepSeekGuard() {
+  if (state.deepseekBusy) return;
+  const enabled = state.deepseek ? !state.deepseek.guard_enabled : false;
+  state.deepseekBusy = true;
+  try {
+    const res = await apiFetch("/api/deepseek/guard", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+    if (res && typeof res.now_ms === "number") {
+      state.deepseek = { ...res, fetchedAtMs: Date.now() };
+      renderDeepSeek();
+    }
+  } catch (err) {
+    reportError(err.message);
+  } finally {
+    state.deepseekBusy = false;
+  }
+}
+
 function resetViewsForProject() {
   state.renderedTabKey = "";
   state.deploy = null;
+  resetRenderSigs();
   state.views.queue = { page: 1, pageSize: 25, q: "", data: null };
   state.views.ledger = { page: 1, pageSize: 25, kind: "all", q: "", data: null };
   state.views.dispositions = { page: 1, pageSize: 25, status: "all", q: "", data: null };
@@ -215,6 +324,10 @@ function resetViewsForProject() {
 }
 
 function renderProjectNav() {
+  const sig = stableSig({ selected: state.selectedId, projects: state.projects });
+  if (sig === state.renderSigs.projects) return;
+  state.renderSigs.projects = sig;
+
   const tabs = $("project-tabs");
   const select = $("project-select");
   tabs.innerHTML = "";
@@ -264,6 +377,20 @@ function renderBanners(d) {
   const rt = d.runtime;
   const dep = d.deploy || {};
   const activeJob = dep.active_job;
+  const recentRestartErr = Boolean(
+    rt.restart_job && rt.restart_job.state === "error" && rt.restart_job.finished_ms && (d.server_now - rt.restart_job.finished_ms) < 60000,
+  );
+  const sig = stableSig({
+    halted: rt.halted,
+    run_state: rt.run_state,
+    stop_immediate: rt.stop_immediate,
+    last_error: rt.last_error,
+    restart_job: rt.restart_job,
+    active_job: activeJob,
+    recentRestartErr,
+  });
+  if (sig === state.renderSigs.banners) return;
+  state.renderSigs.banners = sig;
 
   if (rt.halted && rt.run_state === "halted") {
     haltBanner.hidden = false;
@@ -405,6 +532,19 @@ function renderLivePanel(d) {
   const rt = d.runtime;
   const c = d.counts;
   const g = d.git;
+
+  const sig = stableSig({
+    p: { name: p.name, version: p.version, master_version: p.master_version, outdated: p.outdated },
+    rt,
+    c,
+    wsMode: g.workspace_mode,
+    ahead: g.ahead_of_origin,
+    dr: d.config.discovery_round,
+    busy: state.busyAction,
+    confirmStop: state.confirmStopNow,
+  });
+  if (sig === state.renderSigs.live) return;
+  state.renderSigs.live = sig;
 
   $("project-heading").textContent = p.name;
 
@@ -617,6 +757,9 @@ function updateTabCounts(d) {
     metrics: d.counts.slices_total,
     events: d.counts.events_total,
   };
+  const sig = stableSig({ tab: state.activeTab, counts });
+  if (sig === state.renderSigs.tabCounts) return false;
+  state.renderSigs.tabCounts = sig;
   for (const btn of $("work-tabs").querySelectorAll(".tab-btn")) {
     const key = btn.dataset.tab;
     btn.setAttribute("aria-selected", key === state.activeTab ? "true" : "false");
@@ -631,6 +774,7 @@ function updateTabCounts(d) {
     const c = counts[key];
     btn.innerHTML = c !== undefined ? `${esc(baseText)}<span class="tab-count">${c}</span>` : esc(baseText);
   }
+  return true;
 }
 
 /* Server fetches for active tab + commits */
@@ -700,6 +844,7 @@ function ensureTabShell(tab) {
   const key = `${state.selectedId}:${tab}`;
   if (state.renderedTabKey === key) return;
   state.renderedTabKey = key;
+  state.renderSigs.tabBody = "";
   const host = $("tab-content");
 
   if (tab === "queue") {
@@ -716,7 +861,9 @@ function ensureTabShell(tab) {
       <div id="tab-pager" class="pager-bar"></div>
     `;
     const onSearch = debounce(async () => {
-      v.q = $("queue-search").value;
+      const inp = $("queue-search");
+      if (!inp) return;
+      v.q = inp.value;
       v.page = 1;
       await fetchActiveTabData();
       renderActiveTabData();
@@ -752,7 +899,9 @@ function ensureTabShell(tab) {
       });
     }
     const onSearch = debounce(async () => {
-      v.q = $("ledger-search").value;
+      const inp = $("ledger-search");
+      if (!inp) return;
+      v.q = inp.value;
       v.page = 1;
       await fetchActiveTabData();
       renderActiveTabData();
@@ -785,7 +934,9 @@ function ensureTabShell(tab) {
       renderActiveTabData();
     });
     const onSearch = debounce(async () => {
-      v.q = $("disp-search").value;
+      const inp = $("disp-search");
+      if (!inp) return;
+      v.q = inp.value;
       v.page = 1;
       await fetchActiveTabData();
       renderActiveTabData();
@@ -854,7 +1005,9 @@ function ensureTabShell(tab) {
       renderActiveTabData();
     });
     const onSearch = debounce(async () => {
-      v.q = $("log-search").value;
+      const inp = $("log-search");
+      if (!inp) return;
+      v.q = inp.value;
       v.offset = 0;
       await fetchActiveTabData();
       renderActiveTabData();
@@ -900,7 +1053,9 @@ function ensureTabShell(tab) {
       <div id="metrics-hotspots-wrap"></div>
     `;
     const onSearch = debounce(async () => {
-      v.q = $("coverage-search").value;
+      const inp = $("coverage-search");
+      if (!inp) return;
+      v.q = inp.value;
       v.page = 1;
       await fetchActiveTabData();
       renderActiveTabData();
@@ -929,7 +1084,9 @@ function ensureTabShell(tab) {
       renderActiveTabData();
     });
     const onSearch = debounce(async () => {
-      v.q = $("events-search").value;
+      const inp = $("events-search");
+      if (!inp) return;
+      v.q = inp.value;
       v.page = 1;
       await fetchActiveTabData();
       renderActiveTabData();
@@ -2482,9 +2639,16 @@ async function refreshAll() {
   if (state.pollInFlight) return;
   state.pollInFlight = true;
   try {
-    const list = await apiFetch("/api/projects");
+    const [list, deepseek] = await Promise.all([
+      apiFetch("/api/projects"),
+      apiFetch("/api/deepseek/peak").catch(() => null),
+    ]);
     state.masterVersion = list.master_version || "";
     state.projects = list.projects || [];
+    if (deepseek && typeof deepseek.now_ms === "number") {
+      state.deepseek = { ...deepseek, fetchedAtMs: Date.now() };
+    }
+    renderDeepSeek();
     $("master-version").textContent = `v${state.masterVersion}`;
 
     if (!state.projects.length) {
@@ -2524,6 +2688,12 @@ function startPolling() {
       refreshAll();
     }
   }, 3000);
+  if (state.deepseekTimer) clearInterval(state.deepseekTimer);
+  state.deepseekTimer = setInterval(() => {
+    if (!document.hidden) {
+      renderDeepSeek();
+    }
+  }, 15000);
 }
 
 /* Tab bar horizontal overflow cue */
@@ -2567,6 +2737,7 @@ function init() {
   });
 
   $("btn-refresh").addEventListener("click", () => refreshAll());
+  $("btn-deepseek").addEventListener("click", () => toggleDeepSeekGuard());
   $("btn-retry-load").addEventListener("click", () => refreshAll());
   $("btn-add-item").addEventListener("click", (ev) => openAddModal(ev.currentTarget));
   $("btn-install-repo").addEventListener("click", (ev) => openInstallModal(ev.currentTarget));

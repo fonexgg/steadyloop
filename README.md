@@ -202,6 +202,7 @@ Environment variables:
 | `STEADYLOOP_WEB_PORT` | Port, default `8780` |
 | `STEADYLOOP_SCAN_ROOTS` | Colon-separated directories scanned for installed projects |
 | `STEADYLOOP_SERVICES_JSON` | Optional path to a `services.json` mapping projects to live systemd or Docker services |
+| `STEADYLOOP_DEEPSEEK_GUARD_STATE` | Optional path to the DeepSeek peak-guard JSON state; defaults to `~/.local/state/steadyloop-web/deepseek-guard.json` |
 
 Example user unit, `~/.config/systemd/user/steadyloop-web.service`:
 

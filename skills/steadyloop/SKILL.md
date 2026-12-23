@@ -5,7 +5,7 @@ description: "Use when operating SteadyLoop continuous coding loops: install, co
 
 # SteadyLoop
 
-This bundled skill describes SteadyLoop release 3.1.7. It installs cleanly for
+This bundled skill describes SteadyLoop release 3.1.8. It installs cleanly for
 Codex, Claude Code, Hermes, OpenClaw, or any other skill-capable coding agent. It
 ships with a `<STEADYLOOP_DIR>` placeholder for the clone path: replace that
 placeholder in the installed skill copy with the real absolute clone path, and

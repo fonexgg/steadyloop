@@ -364,6 +364,40 @@ a {
   font-size: 12px;
 }
 
+#btn-deepseek[data-state="peak"] {
+  background: var(--bad);
+  border-color: var(--bad);
+  color: var(--bad-ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+#btn-deepseek[data-state="peak"]:hover:not(:disabled) {
+  background: var(--bad);
+  border-color: var(--bad);
+  color: var(--bad-ink);
+  filter: brightness(1.06);
+}
+
+#btn-deepseek[data-state="offpeak"] {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: var(--ok-ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+#btn-deepseek[data-state="offpeak"]:hover:not(:disabled) {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: var(--ok-ink);
+  filter: brightness(1.06);
+}
+
+#btn-deepseek[data-state="disabled"] {
+  color: var(--ink-muted);
+}
+
 /* Main container */
 .container {
   flex: 1 0 auto;
