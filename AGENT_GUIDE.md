@@ -275,7 +275,25 @@ set `path_prepend` (`python3 loop/run.py config set path_prepend '["~/.cargo/bin
 Note that `path_prepend` and `env` are part of the verification policy signature, so
 changing them on an active checkpoint requires `retry --reason ...`.
 
-### 5. Install into a project and launch the Web Cockpit
+### 5. Pause, resume, or stop a controller
+
+```bash
+python3 loop/run.py pause    # finish the current phase, save, and wait alive
+python3 loop/run.py status   # pausing -> paused -> running after resume
+python3 loop/run.py resume   # continue the same PID and run ID
+python3 loop/run.py stop     # exit after the current phase, including while paused
+```
+
+Pause keeps the run and workspace locks alive, so start, upgrades and workspace
+mutations remain refused until the controller is stopped. Resume never starts a
+replacement process. Pause, resume and stop accept `--expect-run-id RUN_ID`; STOP
+records that identity so a delayed action cannot affect a replacement run. Cockpit
+lifecycle and restart actions pin the displayed run ID automatically. Legacy STOP
+files without a run ID keep their original meaning. The DeepSeek Cockpit guard uses
+owner-scoped pause/resume with `--expect-run-id`, and never issues stop/start; older
+project copies must be upgraded before enabling it.
+
+### 6. Install into a project and launch the Web Cockpit
 
 #### CLI path
 
@@ -331,7 +349,7 @@ built-in Hermes driver (`Option B`), run `run.py agent --phase ...` next.
    Set `STEADYLOOP_SERVICES_JSON` if you maintain a `services.json` file mapping
    projects to systemd or Docker units for service restarts and live journal logs.
 
-### 6. End-to-end verification checklist
+### 7. End-to-end verification checklist
 
 Run every step and quote the actual command output. Never assume a step passed.
 

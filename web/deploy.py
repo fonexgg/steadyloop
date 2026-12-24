@@ -366,9 +366,13 @@ def read_deploy_history(loop_dir, limit=20):
             if not line:
                 continue
             try:
-                records.append(json.loads(line))
+                record = json.loads(line)
             except ValueError:
                 continue
+            # History is a JSONL sequence of objects. Valid JSON scalars/arrays
+            # are corrupt rows too, and must not reach rec.get() callers.
+            if isinstance(record, dict):
+                records.append(record)
     except OSError:
         return []
     records.reverse()
@@ -870,13 +874,13 @@ def _run_deploy_worker(proj, cfg, job_id, mode, preflight_fn, read_active_fn, ru
             _finalize("failed", "Another deploy process already holds deploy.lock.")
             return
 
-        # Step 1: Optional pause loop & wait
+        # Step 1: Optional controller stop & wait
         if mode == "stop_and_ship" and read_active_fn(loop_dir):
-            idx = _start_step("Pause SteadyLoop controller")
+            idx = _start_step("Stop SteadyLoop controller")
             rc, out, err = run_loop_cli_fn(loop_dir, "stop", timeout=20)
             if rc != 0:
                 _finish_step(idx, False, err or out, rc)
-                _finalize("failed", f"Could not request loop pause: {err or out}")
+                _finalize("failed", f"Could not request loop stop: {err or out}")
                 return
             deadline = time.monotonic() + 300
             while time.monotonic() < deadline:

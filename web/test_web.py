@@ -191,6 +191,32 @@ class SteadyLoopWebTests(unittest.TestCase):
         st_ret, _, _ = self._req("POST", "/api/projects/demo-app/control", body={"action": "retry", "reason": ""})
         self.assertEqual(st_ret, 400)
 
+    def test_manual_lifecycle_controls_pin_expected_run(self):
+        cases = [
+            ("pause", ("pause", "--expect-run-id", "run-1")),
+            ("resume", ("resume", "--expect-run-id", "run-1")),
+            ("stop", ("stop", "--expect-run-id", "run-1")),
+            ("stop_now", ("stop", "--now", "--expect-run-id", "run-1")),
+        ]
+        with mock.patch.object(web_server, "_cli_supports_command", return_value=True), \
+                mock.patch.object(web_server, "run_loop_cli", return_value=(0, "done", "")) as cli:
+            for action, expected in cases:
+                with self.subTest(action=action):
+                    cli.reset_mock()
+                    st, _, raw = self._req(
+                        "POST", "/api/projects/demo-app/control",
+                        body={"action": action, "expect_run_id": "run-1"},
+                    )
+                    self.assertEqual(st, 200, raw.decode("utf-8"))
+                    self.assertEqual(cli.call_args.args, (self.loop_dir, *expected))
+            cli.reset_mock()
+            st, _, _ = self._req(
+                "POST", "/api/projects/demo-app/control",
+                body={"action": "stop", "expect_run_id": 123},
+            )
+            self.assertEqual(st, 400)
+            cli.assert_not_called()
+
     def test_server_pagination_search_and_deep_logs(self):
         import sqlite3
 
@@ -282,6 +308,27 @@ class SteadyLoopWebTests(unittest.TestCase):
         dlq = json.loads(raw_lq)
         self.assertEqual(dlq["active"]["matched_lines"], 1)
         self.assertIn("line-0042 NEEDLE_MARKER", dlq["active"]["lines"][0])
+
+    def test_deploy_history_ignores_non_object_json_rows(self):
+        history_path = self.loop_dir / ".runtime" / "deploys.jsonl"
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        valid = {
+            "status": "succeeded",
+            "target_sha": 12345,
+            "finished_ms": 1735689600000,
+            "steps": [None, {"name": "build", "status": "ok"}],
+        }
+        history_path.write_text(
+            "\n".join(("null", "[]", '"junk"', "42", json.dumps(valid), "not json")) + "\n",
+            encoding="utf-8",
+        )
+
+        self.assertEqual(deploy_engine.read_deploy_history(self.loop_dir), [valid])
+        st_state, _, raw_state = self._req("GET", "/api/projects/demo-app/state")
+        self.assertEqual(st_state, 200, raw_state.decode("utf-8"))
+        st_deploy, _, raw_deploy = self._req("GET", "/api/projects/demo-app/deploy")
+        self.assertEqual(st_deploy, 200, raw_deploy.decode("utf-8"))
+        self.assertEqual(json.loads(raw_deploy)["history"], [valid])
 
     def test_deploy_pipeline_preflight_backup_rollback_and_live_verify(self):
         import sqlite3
@@ -955,19 +1002,33 @@ class DeepSeekPeakStatusTests(unittest.TestCase):
 
 class DeepSeekGuardPlanTests(unittest.TestCase):
     def _state(self, **overrides):
-        state = {"enabled": True, "paused": {}, "last_modes": {}, "windows": {}}
+        state = {"enabled": True, "paused": {}, "windows": {}}
         state.update(overrides)
         return state
 
-    def _projects(self, active=True):
-        return [{"id": "demo-app", "loop_dir": Path("/tmp/demo-app/loop"), "active": active}]
+    def _project(self, pid="demo-app", active=True, pause_state=None, owner="", run_id="run-1"):
+        return {
+            "id": pid,
+            "loop_dir": Path("/tmp") / pid / "loop",
+            "active": active,
+            "run_id": run_id if active else "",
+            "pause_state": pause_state or ("running" if active else "idle"),
+            "pause_owner": owner,
+        }
+
+    def _projects(self, active=True, pause_state=None, owner="", run_id="run-1"):
+        return [self._project("demo-app", active, pause_state, owner, run_id)]
+
+    def _paused(self, run_id="run-1", owner="deepseek-guard"):
+        return {"demo-app": {"since_ms": 1, "run_id": run_id, "owner": owner}}
 
     def test_no_action_far_from_peak(self):
         state = self._state()
-        self.assertEqual(web_server.deepseek_guard_plan(_utc_ms(2027, 5, 6, 12, 0, 0), self._projects(True), state), [])
-        self.assertEqual(web_server.deepseek_guard_plan(_utc_ms(2027, 5, 6, 12, 0, 0), self._projects(False), state), [])
+        now = _utc_ms(2027, 5, 6, 12, 0, 0)
+        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(True), state), [])
+        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(False), state), [])
 
-    def test_graceful_stop_only_once_before_peak(self):
+    def test_pause_only_near_and_during_peak(self):
         just_before = _utc_ms(2027, 5, 6, 0, 54, 59, 999)
         self.assertEqual(web_server.deepseek_guard_plan(just_before, self._projects(True), self._state()), [])
         now = _utc_ms(2027, 5, 6, 0, 58, 0)
@@ -975,93 +1036,190 @@ class DeepSeekGuardPlanTests(unittest.TestCase):
         actions = web_server.deepseek_guard_plan(now, self._projects(True), state)
         self.assertEqual(len(actions), 1)
         action = actions[0]
-        self.assertEqual(action["action"], "pre_peak")
-        self.assertEqual(action["args"], ["stop"])
-        self.assertEqual(action["timeout"], 20)
+        self.assertEqual(action["action"], "pause")
+        self.assertEqual(action["args"], ["pause", "--owner", "deepseek-guard", "--expect-run-id", "run-1"])
+        self.assertEqual(action["run_id"], "run-1")
         self.assertEqual(action["window_ms"], _utc_ms(2027, 5, 6, 1, 0, 0))
-        self.assertEqual(action["paused_entry"], {"since_ms": now, "mode": "watch"})
-        self.assertEqual(state["paused"], {})  # plan is pure
+        self.assertEqual(state["paused"], {})
 
         web_server.deepseek_guard_apply(state, action, True, now)
-        self.assertEqual(state["paused"]["demo-app"], {"since_ms": now, "mode": "watch"})
-        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(True), state), [])
-        # The next peak window gets its own single graceful stop.
-        later = _utc_ms(2027, 5, 6, 5, 58, 0)
-        later_actions = web_server.deepseek_guard_plan(later, self._projects(True), state)
-        self.assertEqual(len(later_actions), 1)
-        self.assertEqual(later_actions[0]["window_ms"], _utc_ms(2027, 5, 6, 6, 0, 0))
-
-        inactive = self._projects(False)
-        self.assertEqual(web_server.deepseek_guard_plan(now, inactive, self._state()), [])
-
-    def test_stop_now_once_at_or_after_peak_start(self):
-        now = _utc_ms(2027, 5, 6, 1, 0, 0)
-        state = self._state(last_modes={"demo-app": "once"})
-        actions = web_server.deepseek_guard_plan(now, self._projects(True), state)
-        self.assertEqual(len(actions), 1)
-        action = actions[0]
-        self.assertEqual(action["action"], "stop_now")
-        self.assertEqual(action["args"], ["stop", "--now"])
-        self.assertEqual(action["paused_entry"], {"since_ms": now, "mode": "once"})
-
-        web_server.deepseek_guard_apply(state, action, True, now)
-        self.assertEqual(state["paused"]["demo-app"], {"since_ms": now, "mode": "once"})
-        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(True), state), [])
-        mid_window = _utc_ms(2027, 5, 6, 2, 30, 0)
-        self.assertEqual(web_server.deepseek_guard_plan(mid_window, self._projects(True), state), [])
-        # A still-active controller in the next peak window is stopped once more.
-        next_window = _utc_ms(2027, 5, 6, 6, 30, 0)
-        self.assertEqual(len(web_server.deepseek_guard_plan(next_window, self._projects(True), state)), 1)
-
-    def test_resume_only_paused_inactive_projects_off_peak(self):
-        now = _utc_ms(2027, 5, 6, 4, 30, 0)  # off-peak, next peak is 06:00 UTC
+        self.assertEqual(state["paused"]["demo-app"]["run_id"], "run-1")
+        self.assertEqual(state["paused"]["demo-app"]["owner"], "deepseek-guard")
+        pausing = self._projects(True, "pausing", "deepseek-guard")
+        self.assertEqual(web_server.deepseek_guard_plan(now, pausing, state), [])
+        peak = _utc_ms(2027, 5, 6, 1, 0, 0)
+        self.assertEqual(web_server.deepseek_guard_plan(peak, pausing, state), [])
         self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(False), self._state()), [])
 
-        paused_once = self._state(paused={"demo-app": {"since_ms": 1, "mode": "once"}})
-        actions = web_server.deepseek_guard_plan(now, self._projects(False), paused_once)
-        self.assertEqual([(a["action"], a["args"], a["timeout"]) for a in actions], [("resume", ["start"], 30)])
+    def test_failed_pause_is_not_recorded_and_backs_off(self):
+        now = _utc_ms(2027, 5, 6, 0, 58, 0)
+        state = self._state()
+        projects = self._projects(True)
+        action = web_server.deepseek_guard_plan(now, projects, state)[0]
+        web_server.deepseek_guard_apply(state, action, False, now)
+        self.assertNotIn("demo-app", state["paused"])
+        self.assertEqual(web_server.deepseek_guard_plan(now + 10_000, projects, state), [])
+        self.assertEqual(len(web_server.deepseek_guard_plan(now + 61_000, projects, state)), 1)
 
-        paused_watch = self._state(paused={"demo-app": {"since_ms": 1, "mode": "watch"}})
-        actions_watch = web_server.deepseek_guard_plan(now, self._projects(False), paused_watch)
-        self.assertEqual(actions_watch[0]["args"], ["start", "--watch"])
-
-        # Paused but still active, or not paused at all: nothing happens.
-        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(True), paused_watch), [])
-        other = self._state(paused={"other-app": {"since_ms": 1, "mode": "watch"}})
-        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(False), other), [])
-        # Disabled guard performs no actions at all.
-        disabled = self._state(enabled=False, paused={"demo-app": {"since_ms": 1, "mode": "watch"}})
-        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(False), disabled), [])
-
-    def test_no_resume_inside_pre_peak_window_and_resume_failure_backoff(self):
-        near_peak = _utc_ms(2027, 5, 6, 5, 57, 0)
-        state = self._state(paused={"demo-app": {"since_ms": 1, "mode": "watch"}})
-        self.assertEqual(web_server.deepseek_guard_plan(near_peak, self._projects(False), state), [])
-
+    def test_resume_only_same_guard_owned_active_run_off_peak(self):
         now = _utc_ms(2027, 5, 6, 4, 30, 0)
-        action = web_server.deepseek_guard_plan(now, self._projects(False), state)[0]
+        state = self._state(paused=self._paused())
+        paused = self._projects(True, "paused", "deepseek-guard")
+        actions = web_server.deepseek_guard_plan(now, paused, state)
+        self.assertEqual([(a["action"], a["args"]) for a in actions], [
+            ("resume", ["resume", "--owner", "deepseek-guard", "--expect-run-id", "run-1"]),
+        ])
+        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(False), state), [])
+        self.assertEqual(web_server.deepseek_guard_plan(now, self._projects(True), state), [])
+        manual = self._state(paused=self._paused(owner="operator"))
+        self.assertEqual(web_server.deepseek_guard_plan(
+            now, self._projects(True, "paused", "operator"), manual,
+        ), [])
+        legacy = self._state(paused={"demo-app": {"since_ms": 1}})
+        self.assertEqual(web_server.deepseek_guard_plan(now, paused, legacy), [])
+        mismatch = self._state(paused=self._paused(run_id="other-run"))
+        self.assertEqual(web_server.deepseek_guard_plan(now, paused, mismatch), [])
+        disabled = self._state(enabled=False, paused=self._paused())
+        self.assertEqual(web_server.deepseek_guard_plan(now, paused, disabled), [])
+
+    def test_resume_failure_backoff_and_success(self):
+        now = _utc_ms(2027, 5, 6, 4, 30, 0)
+        state = self._state(paused=self._paused())
+        projects = self._projects(True, "paused", "deepseek-guard")
+        action = web_server.deepseek_guard_plan(now, projects, state)[0]
         web_server.deepseek_guard_apply(state, action, False, now)
         self.assertIn("demo-app", state["paused"])
-        self.assertEqual(web_server.deepseek_guard_plan(now + 10_000, self._projects(False), state), [])
-        self.assertEqual(len(web_server.deepseek_guard_plan(now + 61_000, self._projects(False), state)), 1)
-
-        ok_action = web_server.deepseek_guard_plan(now + 61_000, self._projects(False), state)[0]
-        web_server.deepseek_guard_apply(state, ok_action, True, now + 61_000)
+        self.assertEqual(web_server.deepseek_guard_plan(now + 10_000, projects, state), [])
+        retry = web_server.deepseek_guard_plan(now + 61_000, projects, state)[0]
+        web_server.deepseek_guard_apply(state, retry, True, now + 61_000)
         self.assertNotIn("demo-app", state["paused"])
 
-    def test_last_modes_persist_and_seed_paused_entries(self):
+    def test_reconcile_drops_stale_legacy_manual_and_resumed_markers(self):
+        state = self._state(paused={
+            "legacy": {"since_ms": 1},
+            "stale": {"since_ms": 1, "run_id": "old-run", "owner": "deepseek-guard"},
+            "manual": {"since_ms": 1, "run_id": "run-1", "owner": "operator"},
+            "resumed": {"since_ms": 1, "run_id": "run-1", "owner": "deepseek-guard"},
+            "valid": {"since_ms": 1, "run_id": "run-1", "owner": "deepseek-guard", "pending": "pause"},
+        })
+        projects = [
+            self._project("stale", True, "running", "", "new-run"),
+            self._project("manual", True, "paused", "operator"),
+            self._project("resumed", True, "running", "deepseek-guard"),
+            self._project("valid", True, "paused", "deepseek-guard"),
+        ]
+        self.assertTrue(web_server._reconcile_guard_state(state, projects))
+        self.assertEqual(list(state["paused"]), ["valid"])
+        self.assertNotIn("pending", state["paused"]["valid"])
+
+    def test_tick_journals_pause_and_resume_without_start_or_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
-            state_path = Path(tmp) / "state" / "deepseek-guard.json"
+            state_path = Path(tmp) / "guard.json"
             env_patch = mock.patch.dict(os.environ, {"STEADYLOOP_DEEPSEEK_GUARD_STATE": str(state_path)})
             env_patch.start()
             self.addCleanup(env_patch.stop)
+            events = []
+            original_journal = web_server._journal_guard_action
 
-            self.assertEqual(web_server.read_deepseek_guard_state()["enabled"], True)
-            web_server.record_deepseek_last_mode("demo-app", "once")
-            state = web_server.read_deepseek_guard_state()
-            self.assertEqual(state["last_modes"], {"demo-app": "once"})
-            actions = web_server.deepseek_guard_plan(_utc_ms(2027, 5, 6, 2, 0, 0), self._projects(True), state)
-            self.assertEqual(actions[0]["paused_entry"]["mode"], "once")
+            def journal(action):
+                events.append(("journal", action["action"]))
+                return original_journal(action)
+
+            def cli(_loop_dir, *args, **_kwargs):
+                events.append(("cli", args))
+                return 0, "", ""
+
+            receipts = iter([
+                {"token": "run-1", "pause_state": "running", "pause_owner": ""},
+                {"token": "run-1", "pause_state": "paused", "pause_owner": "deepseek-guard"},
+            ])
+            with mock.patch.object(web_server, "discover_projects", return_value={
+                    "demo-app": {"loop_dir": Path("/tmp/demo-app/loop")}}), \
+                    mock.patch.object(web_server, "read_active_controller", side_effect=lambda _path: next(receipts)), \
+                    mock.patch.object(web_server, "_cli_supports_command", return_value=True), \
+                    mock.patch.object(web_server, "_journal_guard_action", side_effect=journal), \
+                    mock.patch.object(web_server, "run_loop_cli", side_effect=cli):
+                first = web_server.deepseek_guard_tick(_utc_ms(2027, 5, 6, 0, 58, 0))
+                second = web_server.deepseek_guard_tick(_utc_ms(2027, 5, 6, 4, 30, 0))
+            self.assertTrue(first[0]["ok"])
+            self.assertTrue(second[0]["ok"])
+            self.assertEqual(events, [
+                ("journal", "pause"),
+                ("cli", ("pause", "--owner", "deepseek-guard", "--expect-run-id", "run-1")),
+                ("journal", "resume"),
+                ("cli", ("resume", "--owner", "deepseek-guard", "--expect-run-id", "run-1")),
+            ])
+            self.assertFalse(any(event[0] == "cli" and event[1][0] in {"start", "stop"} for event in events))
+
+    def test_command_capability_probe_and_cache(self):
+        web_server._CLI_COMMAND_CACHE.clear()
+        self.addCleanup(web_server._CLI_COMMAND_CACHE.clear)
+        loop_dir = Path("/tmp/legacy-copy/loop")
+        with mock.patch.object(web_server, "run_loop_cli", side_effect=[(0, "", ""), (2, "", ""), (0, "stop --expect-run-id", "")]) as call:
+            self.assertTrue(web_server._cli_supports_command(loop_dir, "pause"))
+            self.assertFalse(web_server._cli_supports_command(loop_dir, "resume"))
+            self.assertTrue(web_server._cli_supports_command(loop_dir, "pause"))
+            self.assertTrue(web_server._cli_supports_command(loop_dir, "stop"))
+        self.assertEqual(call.call_count, 3)
+        self.assertFalse(web_server._cli_supports_command(loop_dir, "start"))
+
+    def test_command_capability_requires_expected_run_flag(self):
+        web_server._CLI_COMMAND_CACHE.clear()
+        self.addCleanup(web_server._CLI_COMMAND_CACHE.clear)
+        loop_dir = Path("/tmp/legacy-copy/loop")
+        with mock.patch.object(web_server, "run_loop_cli", return_value=(0, "pause --owner", "")):
+            self.assertFalse(web_server._cli_supports_command(loop_dir, "pause", "--expect-run-id"))
+        web_server._CLI_COMMAND_CACHE.clear()
+        with mock.patch.object(web_server, "run_loop_cli", return_value=(0, "pause --expect-run-id", "")):
+            self.assertTrue(web_server._cli_supports_command(loop_dir, "pause", "--expect-run-id"))
+
+    def test_restart_worker_refuses_a_replacement_run(self):
+        web_server._RESTART_JOBS.clear()
+        self.addCleanup(web_server._RESTART_JOBS.clear)
+        loop_dir = Path("/tmp/demo-app/loop")
+        with mock.patch.object(web_server, "read_active_controller", return_value={"token": "run-b"}), \
+                mock.patch.object(web_server, "run_loop_cli") as cli:
+            web_server._graceful_restart_worker("demo-app", loop_dir, True, "run-a")
+        cli.assert_not_called()
+        job = web_server._RESTART_JOBS["demo-app"]
+        self.assertEqual(job["state"], "error")
+        self.assertIn("no replacement was started", job["message"])
+
+    def test_restart_worker_stops_only_the_expected_run(self):
+        web_server._RESTART_JOBS.clear()
+        self.addCleanup(web_server._RESTART_JOBS.clear)
+        loop_dir = Path("/tmp/demo-app/loop")
+        receipts = iter([{"token": "run-a"}, None])
+        with mock.patch.object(web_server, "read_active_controller", side_effect=lambda _path: next(receipts)), \
+                mock.patch.object(web_server, "run_loop_cli", side_effect=[(0, "stopped", ""), (0, "Started run-b", "")]) as cli:
+            web_server._graceful_restart_worker("demo-app", loop_dir, True, "run-a")
+        self.assertEqual(cli.call_args_list[0].args, (
+            loop_dir, "stop", "--expect-run-id", "run-a",
+        ))
+        self.assertEqual(cli.call_args_list[1].args, (loop_dir, "start", "--watch"))
+        self.assertEqual(web_server._RESTART_JOBS["demo-app"]["state"], "done")
+
+    def test_receipt_pause_states_and_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            loop_dir = Path(tmp) / "loop"
+            runtime = loop_dir / ".runtime"
+            runtime.mkdir(parents=True)
+            receipt = {"pid": 123, "token": "run-1", "started": 1_000_000_000_000, "pause_state": "paused"}
+            (runtime / "active.json").write_text(json.dumps(receipt))
+            pause = runtime / "PAUSE"
+            pause.write_text(json.dumps({"run_id": "run-1", "requested_ms": 1, "owner": "deepseek-guard"}))
+            with mock.patch.object(web_server, "_pid_is_controller", return_value=True):
+                status = web_server.read_active_controller(loop_dir)
+                self.assertEqual(status["pause_state"], "paused")
+                self.assertEqual(status["pause_owner"], "deepseek-guard")
+                pause.unlink()
+                self.assertEqual(web_server.read_active_controller(loop_dir)["pause_state"], "resuming")
+                receipt.pop("pause_state")
+                (runtime / "active.json").write_text(json.dumps(receipt))
+                pause.write_text(json.dumps({"run_id": "run-1", "requested_ms": 1, "owner": "deepseek-guard"}))
+                self.assertEqual(web_server.read_active_controller(loop_dir)["pause_state"], "pausing")
+                pause.write_text("not json")
+                self.assertEqual(web_server.read_active_controller(loop_dir)["pause_state"], "error")
 
 
 def _isolate_update_state(testcase, base):

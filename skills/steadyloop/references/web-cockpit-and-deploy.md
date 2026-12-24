@@ -172,7 +172,7 @@ Field notes:
 1. Refuses while a blocker exists: dirty isolated worktree, blocking tracked origin
    changes during fast-forward, a stale verification receipt, or a pending
    combined-tree review.
-2. In `stop_and_ship` mode, pauses the project controller and waits for clean exit.
+2. In `stop_and_ship` mode, stops the project controller and waits for clean exit.
 3. Re-validates the receipt and re-runs preflight (`force_refresh=True`) before
    mutating anything.
 4. Runs `pre_checks`.
@@ -211,28 +211,38 @@ Cockpit `/deploy` payload with per-step output.
 - Never restart a live service to test SteadyLoop itself. Use an isolated worktree
   and the unit fixtures in `web/test_web.py`.
 
-## DeepSeek peak check and guard
+## DeepSeek peak check and graceful pause guard
 
-The topbar `DeepSeek check` button toggles an auto guard that runs autonomous
-projects off-peak only. `GET /api/deepseek/peak` returns `now_ms`, `peak`,
-`next_change_ms`, `guard_enabled` and the paused project ids; `POST
-/api/deepseek/guard` with `{"enabled": true|false}` persists the toggle.
+The topbar `DeepSeek check` button toggles a guard that defaults to enabled. `GET
+/api/deepseek/peak` returns `now_ms`, `peak`, `next_change_ms`, `guard_enabled` and
+the guard-owned paused project ids; `POST /api/deepseek/guard` with
+`{"enabled": true|false}` persists the toggle.
 
 - Peak hours are Monday-Friday 01:00-04:00 and 06:00-10:00 UTC, excluding Chinese
   public holidays (a static date table in `web/server.py`, extended yearly from
   the State Council notice). Evaluation is pure UTC, so DST never shifts the
   window; the UI renders the countdown in local time.
-- State lives outside the repo at
+- Guard state lives outside the repo at
   `~/.local/state/steadyloop-web/deepseek-guard.json` (directory 0700, file
   0600); override the path with `STEADYLOOP_DEEPSEEK_GUARD_STATE`.
-- A guard thread ticks every 10 s. It sends a graceful `run.py stop` 5 minutes
-  before a peak window, `run.py stop --now` once per peak window while a
-  controller is still active, and resumes `run.py start --watch` (or plain
-  `start` after a one-shot start) for entries in `paused` once off-peak with no
-  active controller. Disabling the guard stops further actions but keeps the
-  paused markers, so re-enabling resumes them on the next off-peak tick.
-- The guard never edits `.runtime` files or project state; it only calls the CLI
-  verbs and lets `run.py start` clear any leftover stop request.
+- A guard thread ticks every 10 s. Five minutes before peak and during peak it
+  calls `run.py pause --owner deepseek-guard`. The controller finishes the current
+  phase, saves its checkpoint, records itself paused in `active.json`, and stays
+  alive with the same PID, run ID and locks. Off-peak the guard calls
+  `run.py resume --owner deepseek-guard` only for that matching active run. Both
+  commands also pass `--expect-run-id`; a changed active run is refused.
+- The guard never issues `stop --now` or `start`. It does not resume manual pauses,
+  legacy markers, run-ID mismatches or inactive controllers. Disabling the guard
+  stops further actions but leaves existing pause requests for explicit operator
+  resume; re-enabling resumes only markers that still match the live guard-owned run.
+- Manual Cockpit pause/resume/stop/restart actions also pin the displayed run ID.
+  The CLI accepts `--expect-run-id` on pause/resume/stop, and run-scoped STOP cleanup
+  cannot erase a replacement run's request. Legacy STOP files remain supported.
+- Intent is journaled before each CLI call and reconciled with the live receipt on
+  the next tick, so a Cockpit crash cannot duplicate an accepted action or strand a
+  replacement start. Older project copies without `pause`/`resume` are reported as
+  unsupported; never fall back to stop/start. Disable the guard before upgrading
+  the Cockpit and installed copies.
 
 ## Master release update check
 

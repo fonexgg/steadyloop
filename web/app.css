@@ -318,11 +318,15 @@ a {
 }
 
 .dot-stopping,
-.dot-restarting {
+.dot-restarting,
+.dot-pausing,
+.dot-resuming,
+.dot-paused {
   background: var(--warn);
 }
 
-.dot-halted {
+.dot-halted,
+.dot-error {
   background: var(--bad);
 }
 
@@ -659,11 +663,15 @@ a {
 }
 
 .state-label.st-stopping,
-.state-label.st-restarting {
+.state-label.st-restarting,
+.state-label.st-pausing,
+.state-label.st-resuming,
+.state-label.st-paused {
   color: var(--warn);
 }
 
-.state-label.st-halted {
+.state-label.st-halted,
+.state-label.st-error {
   color: var(--bad);
 }
 

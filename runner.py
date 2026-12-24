@@ -136,12 +136,74 @@ class Controller:
         path = self.config.runtime / "STOP"
         if not path.exists():
             return False
-        if not immediate:
-            return True
         try:
-            return json.loads(path.read_text(encoding="utf-8")).get("immediate", False)
+            raw = json.loads(path.read_text(encoding="utf-8"))
         except (ValueError, OSError):
             return True
+        if not isinstance(raw, dict):
+            return True
+        stop_run_id = raw.get("run_id")
+        if (
+            isinstance(stop_run_id, str) and stop_run_id and self._run_token
+            and stop_run_id != self._run_token
+        ):
+            return False
+        if not immediate:
+            return True
+        return bool(raw.get("immediate", False))
+
+    def _pause_request(self, run_id):
+        request = lifecycle.read_pause(self.config.runtime)
+        if request and request["run_id"] != run_id:
+            raise Blocked("pause request belongs to a different run")
+        return request
+
+    def _write_pause_receipt(self, receipt, paused):
+        updated = dict(receipt)
+        if paused:
+            updated["pause_state"] = "paused"
+            updated["paused_ms"] = now()
+        else:
+            updated.pop("pause_state", None)
+            updated.pop("paused_ms", None)
+        atomic_write(self.config.runtime / "active.json", json.dumps(updated) + "\n")
+        receipt.clear()
+        receipt.update(updated)
+
+    def _wait_for_pause(self, receipt):
+        """Wait at a stage boundary and return seconds spent paused."""
+        run_id = receipt["token"]
+        # STOP always wins, including when a checks stage returned early with
+        # an inflight checkpoint and a PAUSE request is also present.
+        if self.stop_requested():
+            return 0.0
+        try:
+            request = self._pause_request(run_id)
+        except (Blocked, ValueError):
+            if self.stop_requested():
+                return 0.0
+            raise
+        if not request or self.stop_requested():
+            return 0.0
+        current = self.store.get("current")
+        if self.stop_requested():
+            return 0.0
+        if current and current.get("inflight"):
+            raise Blocked("pause reached a phase boundary with an active worker; inspect the checkpoint")
+        with self.store.db:
+            self.store.put("current", current)
+        if self.stop_requested():
+            return 0.0
+        self._write_pause_receipt(receipt, True)
+        self.notice(f"paused run {run_id}; checkpoint saved and controller remains alive")
+        started = time.monotonic()
+        while not self.stop_requested() and self._pause_request(run_id):
+            time.sleep(0.25)
+        paused_for = time.monotonic() - started
+        if not self.stop_requested():
+            self._write_pause_receipt(receipt, False)
+            self.notice(f"resumed run {run_id}")
+        return paused_for
 
     def git(self, *args, required=True):
         if args[0] == "commit":
@@ -1886,17 +1948,30 @@ class Controller:
                 self.recover()
             except WorkspaceChanged:
                 pass
-            atomic_write(self.config.runtime / "active.json", json.dumps(receipt) + "\n")
+            # Publish a new run and discard stale pause requests under the same
+            # lock used by pause/resume, so an old guard action cannot cross a
+            # controller handoff and disrupt the replacement run.
+            with lifecycle.pause_mutation_lock(self.config.runtime):
+                lifecycle.clear_pause(self.config.runtime, _locked=True)
+                atomic_write(self.config.runtime / "active.json", json.dumps(receipt) + "\n")
             if not self.store.get("current"):
                 with self.store.db:
                     self.store.put("empty_audits", 0)
             while not self.stop_requested():
+                self._wait_for_pause(receipt)
+                if self.stop_requested():
+                    break
                 result = self.advance()
                 self.store.render()
                 if result == "completed":
                     completed += 1
                 elif result == "quarantined":
                     quarantined += 1
+                if self.stop_requested():
+                    break
+                self._wait_for_pause(receipt)
+                if self.stop_requested():
+                    break
                 if result == "completed" and max_items and completed >= max_items:
                     extra = f"; {quarantined} item(s) quarantined" if quarantined else ""
                     outcome, detail = "limit", f"Requested completion limit reached: {completed} verified item(s){extra}."
@@ -1909,6 +1984,11 @@ class Controller:
                         return
                     deadline = time.monotonic() + self.config.get("idle_seconds", 300)
                     while time.monotonic() < deadline and not self.stop_requested():
+                        paused_for = self._wait_for_pause(receipt)
+                        if paused_for:
+                            deadline += paused_for
+                        if self.stop_requested():
+                            break
                         time.sleep(0.25)
                         if self.store.next_item():
                             break
@@ -1933,16 +2013,22 @@ class Controller:
             try:
                 self.store.finish_run(receipt["token"], outcome, detail)
             finally:
-                if outcome in {"stopped", "interrupted"}:
-                    stop_path = self.config.runtime / "STOP"
-                    if stop_path.exists() and not stop_path.is_symlink():
-                        stop_path.unlink(missing_ok=True)
-                active_path = self.config.runtime / "active.json"
-                try:
-                    if active_path.exists() and json.loads(active_path.read_text(encoding="utf-8")).get("token") == receipt["token"]:
-                        active_path.unlink()
-                except (FileNotFoundError, ValueError, OSError):
-                    pass
+                with lifecycle.pause_mutation_lock(self.config.runtime):
+                    try:
+                        lifecycle.clear_pause(self.config.runtime, receipt["token"], _locked=True)
+                    except (OSError, ValueError):
+                        pass
+                    active_path = self.config.runtime / "active.json"
+                    try:
+                        if active_path.exists() and json.loads(active_path.read_text(encoding="utf-8")).get("token") == receipt["token"]:
+                            active_path.unlink()
+                    except (FileNotFoundError, ValueError, OSError):
+                        pass
+                    if outcome in {"stopped", "interrupted"}:
+                        try:
+                            lifecycle.clear_stop(self.config.runtime, receipt["token"], _locked=True)
+                        except (OSError, ValueError):
+                            pass
 
     def notice(self, text):
         message = f"[{agents.local_stamp(now())}] {text}\n"
@@ -2055,6 +2141,13 @@ def parser():
     waiter.add_argument("--after-event", type=int, default=0, help="last delivered event ID")
     stop = commands.add_parser("stop", help="stop after the current phase")
     stop.add_argument("--now", action="store_true", help="interrupt the active process group")
+    stop.add_argument("--expect-run-id", help="refuse the request if the active run identity changed")
+    pause = commands.add_parser("pause", help="finish the current phase, then wait without exiting")
+    pause.add_argument("--owner", default="operator", help="pause owner recorded for resume authorization")
+    pause.add_argument("--expect-run-id", help="refuse the request if the active run identity changed")
+    resume = commands.add_parser("resume", help="resume a paused controller without starting a new run")
+    resume.add_argument("--owner", help="require this pause owner before resuming")
+    resume.add_argument("--expect-run-id", help="refuse the request if the active run identity changed")
     retry = commands.add_parser("retry", help="clear a blocker after an operator intervention")
     retry.add_argument("--reason", required=True)
     abandon = commands.add_parser("abandon", help="abandon a stopped discover or blocked-item checkpoint")
@@ -2162,11 +2255,26 @@ def main():
             if settings.get("driver") != args.agent:
                 config.data["agent"] = {"driver": args.agent, "timeout_seconds": settings.get("timeout_seconds", 0)}
         if args.action == "stop":
-            if not lifecycle.active(config):
+            receipt = lifecycle.request_stop(config, args.now, args.expect_run_id)
+            if receipt is None:
                 print("No active controller is running.")
                 return 0
-            atomic_write(config.runtime / "STOP", json.dumps({"immediate": args.now}) + "\n")
-            print("Stop requested. Partial work is preserved.")
+            print(f"Stop requested for run {receipt['token']}. Partial work is preserved.")
+            return 0
+        if args.action in {"pause", "resume"}:
+            if args.action == "pause":
+                receipt, created = lifecycle.request_pause(config, args.owner, args.expect_run_id)
+                print(
+                    f"Pause requested for run {receipt['token']}. The controller will finish the current phase, "
+                    "save its checkpoint, and wait without exiting." if created else
+                    f"Pause is already requested for run {receipt['token']}."
+                )
+            else:
+                receipt, removed = lifecycle.resume_pause(config, args.owner, args.expect_run_id)
+                print(
+                    f"Resume requested for run {receipt['token']}." if removed else
+                    f"No pause request is pending for run {receipt['token']}."
+                )
             return 0
         if args.action in {"validate", "doctor"}:
             config.validate_run()
@@ -2368,13 +2476,18 @@ def main():
             counts = {}
             for x in all_items:
                 counts[x["status"]] = counts.get(x["status"], 0) + 1
+            controller = lifecycle.active(config)
+            pause_state, pause_request = lifecycle.pause_status(config.runtime, controller)
+            if controller:
+                controller["pause_state"] = pause_state
+                controller["pause_owner"] = pause_request["owner"] if pause_request else ""
             print(
                 json.dumps(
                     display_times({
                         "version": release["version"],
                         "installation": release,
                         "agents": {phase: config.agent(phase) for phase in ("assess", "implement", "verify", "discover")},
-                        "controller": lifecycle.active(config),
+                        "controller": controller,
                         "stop_requested": (config.runtime / "STOP").exists(),
                         "halted": store.get("halted"),
                         "stage": current.get("stage") if current else "idle",
@@ -2426,8 +2539,9 @@ def main():
                 if args.max_items < 0:
                     raise ValueError("--max-items cannot be negative")
                 stop = config.runtime / "STOP"
-                if stop.exists():
-                    stop.unlink()
+                with lifecycle.pause_mutation_lock(config.runtime):
+                    if stop.exists():
+                        stop.unlink()
                 controller = Controller(config, store, lock_fd)
 
                 def stop_signal(_number, _frame):

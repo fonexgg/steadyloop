@@ -180,12 +180,21 @@ python3 loop/run.py doctor --probe      # checks binaries + live probes (hermes 
 python3 loop/run.py start --watch
 python3 loop/run.py wait --run-id RUN_ID
 python3 loop/run.py status
+python3 loop/run.py pause       # finish the current phase, then wait alive
+python3 loop/run.py resume      # continue the same PID and run ID
+python3 loop/run.py stop        # exit after the current phase instead
 ```
 
 `start --watch` detaches the controller and prints its PID, version and run ID;
-`wait --run-id` consumes no model calls and exits when that run ends. `stop` exits
-cleanly at the next phase boundary; `stop --now` interrupts the active worker and
-preserves its checkpoint.
+`wait --run-id` consumes no model calls and exits when that run ends. `pause` saves
+the checkpoint at a phase boundary and keeps the controller, run and workspace locks
+alive while idle, so a second start is refused. `resume` continues that same run; it
+never starts a replacement process. `stop` exits cleanly at the next phase boundary,
+including while paused, and `stop --now` interrupts the active worker and preserves
+its checkpoint. Pause, resume and stop accept `--expect-run-id RUN_ID`; STOP records
+the run identity so a delayed action cannot affect a replacement. Cockpit lifecycle
+and restart actions pin the displayed run automatically. Stop the controller before
+upgrades, workspace mutations or deploys that require an inactive controller.
 
 ### Start the Web Cockpit
 
@@ -204,6 +213,14 @@ Environment variables:
 | `STEADYLOOP_SERVICES_JSON` | Optional path to a `services.json` mapping projects to live systemd or Docker services |
 | `STEADYLOOP_DEEPSEEK_GUARD_STATE` | Optional path to the DeepSeek peak-guard JSON state; defaults to `~/.local/state/steadyloop-web/deepseek-guard.json` |
 | `STEADYLOOP_UPDATE_STATE` | Optional path to the master update-check state JSON; defaults to `~/.local/state/steadyloop-web/update-state.json` |
+
+The DeepSeek guard defaults to enabled. Near and during peak windows it requests a
+graceful controller pause; off-peak it resumes only the same guard-owned run. Every
+guard call pins the planned identity with `--expect-run-id`; a replacement run is
+refused rather than paused or resumed. The guard never issues `stop --now` or starts
+a replacement controller, and it does not resume manual pauses, stale runs or legacy
+markers. Project copies need the graceful `pause` and `resume` commands; older copies
+are reported as unsupported instead of falling back to stop/start. Disable the guard before upgrading the Cockpit and project copies.
 
 Example user unit, `~/.config/systemd/user/steadyloop-web.service`:
 
@@ -345,11 +362,15 @@ permissions. Runtime state, transcripts, credentials and backups stay in
 ```bash
 python3 -B -m unittest discover -s tests -q
 python3 -B -m unittest -v web/test_web.py
+# Optional browser regressions; skips cleanly without Playwright/Chromium:
+python3 -B -m unittest -v web/test_frontend.py
 ```
 
 The suite uses isolated temporary repositories, deterministic CLI worker fixtures and
-real Git operations. It never touches production data. Optional live probes
-(`tests/live_*.py`) consume provider usage and are not part of the gate.
+real Git operations. It never touches production data. The optional browser suite
+uses synthetic HTTP payloads and does not change the standard-library-only runtime.
+Optional live probes (`tests/live_*.py`) consume provider usage and are not part of
+the gate.
 
 ### License
 

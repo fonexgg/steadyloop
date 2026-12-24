@@ -41,6 +41,7 @@ const state = {
   healthPollActive: false,
   healthPollToken: 0,
   drawerMode: null, // "item" | "commit" | "deploy" | "reconcile" | "doctor" | null
+  drawerGeneration: 0,
   lastTriggerEl: null,
   // Per-view paginated query state & cached server responses
   views: {
@@ -134,10 +135,14 @@ function debounce(fn, ms = 220) {
 function runStateLabel(runState) {
   const map = {
     running: "Running",
-    stopping: "Pausing after current phase",
+    pausing: "Pausing",
+    paused: "Paused",
+    resuming: "Resuming",
+    stopping: "Stopping",
     restarting: "Restarting gracefully",
     halted: "Halted",
     idle: "Idle",
+    error: "Controller error",
     unconfigured: "Not configured",
   };
   return map[runState] || runState;
@@ -183,6 +188,28 @@ function reportError(message) {
   showAlert("error", message);
 }
 
+function captureMutationScope() {
+  const projectId = state.selectedId;
+  const generation = state.drawerGeneration;
+  const mode = state.drawerMode;
+  const hadDrawer = Boolean(mode && !$("drawer-backdrop").hidden);
+  const drawerCurrent = () => hadDrawer && drawerRequestIsCurrent(generation, mode, projectId);
+  return {
+    projectId,
+    mode,
+    projectCurrent: () => state.selectedId === projectId,
+    drawerCurrent,
+  };
+}
+
+function reportMutationError(scope, message) {
+  if (scope.drawerCurrent()) {
+    setDrawerAlert(message);
+  } else if (scope.projectCurrent()) {
+    showAlert("error", message);
+  }
+}
+
 function stableSig(value) {
   return JSON.stringify(value, (k, v) => (k === "server_now" ? undefined : v));
 }
@@ -222,13 +249,25 @@ async function apiFetch(url, options = {}) {
     if (timer !== null) clearTimeout(timer);
   }
   let payload = null;
+  let parseError = null;
   try {
     payload = await res.json();
-  } catch {
-    payload = null;
+  } catch (err) {
+    parseError = err;
   }
   if (!res.ok) {
     throw new Error((payload && payload.error) || `Request failed (${res.status})`);
+  }
+  if (res.status === 204) return null;
+  if (parseError) {
+    throw new Error(`Request failed: body is not valid JSON (${res.status})`);
+  }
+  if (payload === null) {
+    throw new Error("Request failed: expected a JSON object, got null");
+  }
+  if (typeof payload !== "object" || Array.isArray(payload)) {
+    const kind = Array.isArray(payload) ? "array" : typeof payload;
+    throw new Error(`Request failed: expected a JSON object, got ${kind}`);
   }
   return payload;
 }
@@ -490,8 +529,49 @@ function resetViewsForProject() {
   state.views.events = { page: 1, pageSize: 50, kind: "all", q: "", data: null };
   state.views.commits = { page: 1, pageSize: 15, q: "", data: null };
   state.views.logs = { source: "worker", file: "", lines: 500, offset: 0, q: "", autoScroll: true, data: null };
+  for (const view of Object.values(state.views)) {
+    view.data = null;
+    view.error = null;
+  }
   const cSearch = $("commits-search");
   if (cSearch) cSearch.value = "";
+}
+
+function invalidateDrawer() {
+  state.drawerGeneration += 1;
+  state.drawerMode = null;
+  $("drawer-backdrop").hidden = true;
+  clearDrawerAlert();
+}
+
+function clearSelectedProjectView() {
+  state.detail = null;
+  state.reqSeq.selected += 1;
+  state.reqSeq.tab += 1;
+  state.reqSeq.commits += 1;
+  invalidateDrawer();
+  $("loading-view").hidden = false;
+  $("cockpit").hidden = true;
+  $("error-view").hidden = true;
+  $("empty-view").hidden = true;
+  $("project-heading").textContent = "";
+  $("project-submeta").textContent = "";
+  $("control-bar").innerHTML = "";
+  $("worktree-actions").innerHTML = "";
+  $("now-card").innerHTML = "";
+  $("transition-banner").hidden = true;
+  $("halt-banner").hidden = true;
+  $("sync-meta").textContent = "Loading...";
+}
+
+function showFatalError(message) {
+  state.detail = null;
+  $("loading-view").hidden = true;
+  $("cockpit").hidden = true;
+  $("empty-view").hidden = true;
+  $("error-view").hidden = false;
+  $("error-view-detail").textContent = message;
+  $("sync-meta").textContent = "Load failed";
 }
 
 function renderProjectNav() {
@@ -528,6 +608,7 @@ function renderProjectNav() {
 
 function selectProject(projectId) {
   if (state.selectedId === projectId && state.detail) return;
+  clearSelectedProjectView();
   state.selectedId = projectId;
   state.confirmStopNow = false;
   state.confirmIntegrate = false;
@@ -556,6 +637,8 @@ function renderBanners(d) {
     halted: rt.halted,
     run_state: rt.run_state,
     stop_immediate: rt.stop_immediate,
+    pause_owner: rt.pause_owner,
+    pause_error: rt.pause_error,
     last_error: rt.last_error,
     restart_job: rt.restart_job,
     active_job: activeJob,
@@ -575,7 +658,24 @@ function renderBanners(d) {
     $("btn-preview-reconcile").hidden = true;
   }
 
-  if (activeJob && activeJob.status === "running") {
+  if (rt.run_state === "error") {
+    transBanner.hidden = false;
+    transBanner.textContent = `Controller pause error: ${rt.pause_error || "invalid pause state"}. Inspect the controller before retrying; no automatic resume was attempted.`;
+  } else if (rt.run_state === "pausing") {
+    transBanner.hidden = false;
+    transBanner.textContent = `Pause requested by ${rt.pause_owner || "operator"}. Finishing the active phase and saving the checkpoint; waiting without exiting so the same run can resume.`;
+  } else if (rt.run_state === "paused") {
+    transBanner.hidden = false;
+    transBanner.textContent = `Paused by ${rt.pause_owner || "operator"}. Checkpoint saved; the same controller remains alive and retains its run locks.`;
+  } else if (rt.run_state === "resuming") {
+    transBanner.hidden = false;
+    transBanner.textContent = "Resuming the paused run; waiting for the controller to continue from its saved phase boundary.";
+  } else if (rt.run_state === "stopping") {
+    transBanner.hidden = false;
+    transBanner.textContent = rt.stop_immediate
+      ? "Stop requested. Interrupting the active worker, saving the checkpoint, and exiting now."
+      : "Stop requested. Controller will finish the current phase, save the checkpoint, and exit cleanly.";
+  } else if (activeJob && activeJob.status === "running") {
     transBanner.hidden = false;
     transBanner.innerHTML = `
       <div class="banner-row">
@@ -587,17 +687,24 @@ function renderBanners(d) {
   } else if (rt.run_state === "restarting" && rt.restart_job) {
     transBanner.hidden = false;
     transBanner.textContent = `Restarting gracefully: ${rt.restart_job.message}`;
-  } else if (rt.run_state === "stopping") {
-    transBanner.hidden = false;
-    transBanner.textContent = rt.stop_immediate
-      ? "Immediate stop requested. Interrupting active worker and saving checkpoint."
-      : "Graceful pause requested. Controller will finish the current phase, save checkpoint, and exit cleanly.";
   } else if (rt.restart_job && rt.restart_job.state === "error" && rt.restart_job.finished_ms && (d.server_now - rt.restart_job.finished_ms) < 60000) {
     transBanner.hidden = false;
     transBanner.textContent = `Last restart note: ${rt.restart_job.message}`;
   } else {
     transBanner.hidden = true;
   }
+}
+
+function appendControlButton(bar, label, className, action, { disabled = false, title = "" } = {}) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = `btn ${className}`;
+  btn.textContent = label;
+  btn.disabled = disabled;
+  if (title) btn.title = title;
+  btn.addEventListener("click", () => sendControl(action));
+  bar.appendChild(btn);
+  return btn;
 }
 
 function renderControls(d) {
@@ -612,10 +719,19 @@ function renderControls(d) {
     pauseBtn.type = "button";
     pauseBtn.className = "btn btn-secondary";
     pauseBtn.textContent = "Pause";
-    pauseBtn.title = "Finish the current phase, preserve checkpoint, and stop cleanly";
+    pauseBtn.title = "Finish the current phase, save the checkpoint, and wait without exiting; then resume the same run";
     pauseBtn.disabled = busy;
     pauseBtn.addEventListener("click", () => sendControl("pause"));
     bar.appendChild(pauseBtn);
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "btn btn-danger-outline";
+    stopBtn.textContent = "Stop";
+    stopBtn.title = "Finish the current phase, save the checkpoint, and exit the controller";
+    stopBtn.disabled = busy;
+    stopBtn.addEventListener("click", () => sendControl("stop"));
+    bar.appendChild(stopBtn);
 
     const restartBtn = document.createElement("button");
     restartBtn.type = "button";
@@ -660,6 +776,32 @@ function renderControls(d) {
       });
       bar.appendChild(stopNowBtn);
     }
+  } else if (rs === "pausing" || rs === "paused") {
+    appendControlButton(bar, "Resume", "btn-primary", "resume", {
+      disabled: busy,
+      title: "Resume the same controller run from its saved checkpoint",
+    });
+    appendControlButton(bar, "Stop", "btn-danger-outline", "stop", {
+      disabled: busy,
+      title: "Exit the controller after preserving its checkpoint",
+    });
+    appendControlButton(bar, "Stop now", "btn-danger-outline", "stop_now", {
+      disabled: busy,
+      title: "Interrupt the controller and save its checkpoint immediately",
+    });
+  } else if (rs === "resuming") {
+    const label = document.createElement("span");
+    label.className = "muted-meta";
+    label.textContent = "Resuming the same run...";
+    bar.appendChild(label);
+    appendControlButton(bar, "Stop", "btn-danger-outline", "stop", { disabled: busy });
+    appendControlButton(bar, "Stop now", "btn-danger-outline", "stop_now", { disabled: busy });
+  } else if (rs === "error") {
+    const error = document.createElement("span");
+    error.className = "form-error";
+    error.textContent = rt.pause_error || "Controller pause state is invalid; inspect it before retrying.";
+    bar.appendChild(error);
+    appendControlButton(bar, "Stop now", "btn-danger-outline", "stop_now", { disabled: busy });
   } else if (rs === "stopping") {
     const stopNowBtn = document.createElement("button");
     stopNowBtn.type = "button";
@@ -726,7 +868,7 @@ function renderLivePanel(d) {
   ];
   if (p.outdated) {
     subParts.push(`<span class="outdated-note">Behind master v${esc(p.master_version)}</span>`);
-    const canUpgrade = !["running", "stopping", "restarting"].includes(rt.run_state);
+    const canUpgrade = !["running", "pausing", "paused", "resuming", "stopping", "restarting", "error"].includes(rt.run_state);
     subParts.push(
       `<button type="button" class="btn btn-secondary btn-sm" id="btn-upgrade-project"${canUpgrade ? "" : " disabled"} title="${canUpgrade ? "Back up SQLite state, then upgrade this copy to the master release" : "Stop the controller before upgrading"}">Upgrade to v${esc(p.master_version)}</button>`,
     );
@@ -747,7 +889,27 @@ function renderLivePanel(d) {
 
   const nowEl = $("now-card");
   const inf = rt.inflight;
-  if (rt.run_state === "running" || rt.run_state === "stopping") {
+  if (rt.run_state === "error") {
+    nowEl.innerHTML = `
+      <div class="now-row-top"><div class="now-phase">Controller pause error</div></div>
+      <p class="now-item-title form-error">${esc(rt.pause_error || "Invalid pause state; inspect the controller before retrying.")}</p>
+      <p class="wt-hint">No automatic resume was attempted. The checkpoint and controller require manual inspection.</p>
+    `;
+  } else if (["pausing", "paused", "resuming"].includes(rt.run_state)) {
+    const pauseCopy = {
+      pausing: ["Pause requested", "Finishing the active phase and saving the checkpoint; waiting without exiting."],
+      paused: ["Controller paused", "Checkpoint saved. The same controller and run locks remain alive while idle."],
+      resuming: ["Resuming paused run", "The same controller is continuing from its saved phase boundary."],
+    }[rt.run_state];
+    nowEl.innerHTML = `
+      <div class="now-row-top">
+        <div class="now-phase">${esc(pauseCopy[0])}</div>
+        ${rt.pid ? `<div class="now-elapsed mono">PID ${esc(rt.pid)}</div>` : ""}
+      </div>
+      <p class="now-item-title">${esc(pauseCopy[1])}</p>
+      <div class="now-telemetry"><span><strong>Pause owner:</strong> ${esc(rt.pause_owner || "operator")}</span></div>
+    `;
+  } else if (rt.run_state === "running" || rt.run_state === "stopping") {
     const stageText = rt.stage || "starting";
     const item = rt.active_item;
     const itemHeading = item
@@ -950,6 +1112,37 @@ function updateTabCounts(d) {
 }
 
 /* Server fetches for active tab + commits */
+function requireArrayField(data, field, label) {
+  if (!Array.isArray(data[field])) {
+    throw new Error(`Invalid ${label} response: expected ${field} to be an array`);
+  }
+}
+
+function requireObjectRows(data, field, label) {
+  requireArrayField(data, field, label);
+  if (data[field].some((row) => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new Error(`Invalid ${label} response: expected ${field} rows to be objects`);
+  }
+}
+
+function validateActiveTabPayload(tab, data) {
+  if (["queue", "ledger", "dispositions"].includes(tab)) {
+    requireObjectRows(data, "items", tab);
+  } else if (tab === "metrics") {
+    requireObjectRows(data, "slices", tab);
+  } else if (tab === "events") {
+    requireObjectRows(data, "events", tab);
+    requireArrayField(data, "kinds", tab);
+  } else if (tab === "logs") {
+    if (!data.active || typeof data.active !== "object" || Array.isArray(data.active)) {
+      throw new Error("Invalid logs response: expected active to be an object");
+    }
+    requireArrayField(data.active, "lines", "logs active");
+    requireObjectRows(data, "files", "logs");
+  }
+  return data;
+}
+
 async function fetchActiveTabData({ auto = false } = {}) {
   if (!state.selectedId) return;
   const projectId = state.selectedId;
@@ -981,13 +1174,15 @@ async function fetchActiveTabData({ auto = false } = {}) {
   try {
     const data = await apiFetch(url);
     if (seq !== state.reqSeq.tab || state.selectedId !== projectId || state.activeTab !== tab) return;
+    validateActiveTabPayload(tab, data);
     v.data = data;
     v.error = null;
     if (typeof data.page === "number") v.page = data.page;
   } catch (err) {
-    if (seq !== state.reqSeq.tab || state.selectedId !== projectId) return;
+    if (seq !== state.reqSeq.tab || state.selectedId !== projectId || state.activeTab !== tab) return;
     v.error = err.message || "Request failed";
-    if (!auto) throw err;
+    if (auto) throw err;
+    v.data = null;
   }
 }
 
@@ -1001,13 +1196,15 @@ async function fetchCommitsData({ auto = false } = {}) {
   try {
     const data = await apiFetch(`/api/projects/${pid}/commits?${qs}`);
     if (seq !== state.reqSeq.commits || state.selectedId !== projectId) return;
+    requireObjectRows(data, "commits", "commits");
     v.data = data;
     v.error = null;
     if (typeof data.page === "number") v.page = data.page;
   } catch (err) {
-    if (seq !== state.reqSeq.commits) return;
+    if (seq !== state.reqSeq.commits || state.selectedId !== projectId) return;
     v.error = err.message || "Request failed";
-    if (!auto) throw err;
+    if (auto) throw err;
+    v.data = null;
   }
 }
 
@@ -1270,7 +1467,7 @@ function ensureTabShell(tab) {
 function renderTabError(tab, message) {
   if (tab === "logs") {
     const metaEl = $("log-meta-text");
-    if (metaEl) metaEl.textContent = `Log fetch failed: ${message}`;
+    if (metaEl) metaEl.textContent = `Could not load this tab: ${message}`;
     const box = $("log-box");
     if (box) box.textContent = "";
     return;
@@ -1608,7 +1805,7 @@ function renderGitPanel(d) {
   const g = d.git;
   const rt = d.runtime;
   const dep = d.deploy || {};
-  const isRunning = rt.run_state === "running" || rt.run_state === "stopping" || rt.run_state === "restarting";
+  const isRunning = ["running", "pausing", "paused", "resuming", "stopping", "restarting", "error"].includes(rt.run_state);
 
   $("git-mode-tag").textContent = g.workspace_mode === "isolated" ? "Isolated worktree" : "Shared checkout";
 
@@ -1720,7 +1917,7 @@ function renderGitPanel(d) {
     } else if (jobRunning) {
       subText = job.message;
     } else if (lastDep) {
-      subText = `Last release ${formatFinnish(lastDep.finished_ms || lastDep.started_ms)}: ${lastDep.status} (${(lastDep.target_sha || "").slice(0, 10)})`;
+      subText = `Last release ${formatFinnish(lastDep.finished_ms || lastDep.started_ms)}: ${lastDep.status} (${String(lastDep.target_sha ?? "").slice(0, 10)})`;
     } else {
       subText = "Integrates verified commits, backs up DB on migrations, builds, restarts, and verifies health.";
     }
@@ -1808,8 +2005,8 @@ function renderGitPanel(d) {
     if (g.ahead_of_origin > 0) {
       if (isRunning) {
         hint = dep.configured
-          ? `Loop is running. Use "Ship to live" to ship verified commits immediately or pause & ship.`
-          : `Pause the loop first before integrating verified worktree commits into ${g.target_branch}.`;
+          ? `Controller is active. Use "Ship to live" for verified commits or stop the loop before integrating.`
+          : `Stop the loop first before integrating verified worktree commits into ${g.target_branch}.`;
       } else if (g.behind_origin > 0) {
         hint = `${g.target_branch} moved ahead; sync and verify the combined tree before integrating.`;
       } else if (g.dirty_files.length > 0 || blockingOrigin.length > 0) {
@@ -1870,7 +2067,7 @@ function renderGitPanel(d) {
     const p = document.createElement("p");
     p.className = "wt-hint";
     p.textContent = isRunning
-      ? "Pause the loop before creating an isolated worktree."
+      ? "Stop the loop before creating an isolated worktree; a paused controller still holds its run locks."
       : "Isolated worktrees keep loop builds and checks out of the live checkout.";
     wtHost.appendChild(p);
   }
@@ -1907,8 +2104,27 @@ function renderCommits() {
   const pager = $("commits-pager");
   const meta = $("commits-meta");
 
+  if (v.error && !data) {
+    meta.textContent = "Commit fetch failed";
+    pager.innerHTML = "";
+    list.innerHTML = `
+      <div class="state-inline">
+        <p class="form-error">Could not load commits: ${esc(v.error)}</p>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-commits-retry">Retry</button>
+      </div>
+    `;
+    $("btn-commits-retry").addEventListener("click", async () => {
+      v.error = null;
+      await fetchCommitsData();
+      renderCommits();
+    });
+    return;
+  }
+
   if (!data) {
-    const fallback = d && d.git ? d.git.recent_commits : [];
+    const fallback = d && d.git && Array.isArray(d.git.recent_commits)
+      ? d.git.recent_commits.filter((cm) => cm && typeof cm === "object" && !Array.isArray(cm))
+      : [];
     meta.textContent = d && d.git ? `${d.git.commits_total || fallback.length} total` : "";
     if (!fallback.length) {
       list.innerHTML = `<p class="empty-note">Loading commits...</p>`;
@@ -1962,17 +2178,21 @@ function wireCommitRows(list) {
 }
 
 function renderConfigSummary(d) {
-  const cfg = d.config;
+  const cfg = d.config || {};
   const roundText = cfg.discovery_round
     ? `${cfg.discovery_round.problems ?? 1} problem + ${cfg.discovery_round.ideas ?? 1} idea/QOL per round`
     : "Legacy lens rotation";
-  const checksText = [...cfg.fast_checks, ...cfg.checks].join(", ") || "None configured";
-  const scopeText = (cfg.scope || []).join(", ") || "Not configured";
+  const fastChecks = Array.isArray(cfg.fast_checks) ? cfg.fast_checks : [];
+  const checks = Array.isArray(cfg.checks) ? cfg.checks : [];
+  const checksText = [...fastChecks, ...checks].join(", ") || "None configured";
+  const scopeValid = Array.isArray(cfg.scope);
+  const scopeText = scopeValid ? (cfg.scope.join(", ") || "Not configured") : "Invalid config: scope must be an array";
+  const configWarning = scopeValid ? "" : `<p class="form-error">Invalid config: scope must be an array.</p>`;
   const timeoutText = cfg.timeout_seconds != null
     ? `${cfg.timeout_seconds}s phase · ${cfg.inactivity_timeout_seconds ?? "?"}s inactivity`
     : "Unbounded (pre-3.0 copy)";
   const agentLines = ["discover", "assess", "implement", "verify"].map((phase) => {
-    const a = cfg.agents[phase] || {};
+    const a = (cfg.agents && cfg.agents[phase]) || {};
     const spec = [
       a.profile ? `@${a.profile}` : "",
       a.provider || "",
@@ -1996,6 +2216,7 @@ function renderConfigSummary(d) {
     : "";
 
   $("config-summary").innerHTML = `
+    ${configWarning}
     <div class="config-list">
       <div class="config-row"><span class="config-k">Discovery</span><span class="config-v">${esc(roundText)}</span></div>
       <div class="config-row"><span class="config-k">Scope</span><span class="config-v mono">${esc(scopeText)}</span></div>
@@ -2035,6 +2256,7 @@ function renderAll() {
 
 /* Drawers & Modals */
 function openDrawer(mode, title, subtitle, bodyHtml, triggerEl) {
+  const generation = ++state.drawerGeneration;
   state.drawerMode = mode;
   state.lastTriggerEl = triggerEl || document.activeElement;
   $("drawer-title").textContent = title;
@@ -2043,13 +2265,23 @@ function openDrawer(mode, title, subtitle, bodyHtml, triggerEl) {
   $("drawer-backdrop").hidden = false;
   clearDrawerAlert();
   $("drawer-panel").focus();
+  return generation;
+}
+
+function drawerRequestIsCurrent(generation, mode, projectId) {
+  return generation === state.drawerGeneration
+    && state.drawerMode === mode
+    && state.selectedId === projectId
+    && !$("drawer-backdrop").hidden;
 }
 
 function closeDrawer() {
-  if ($("drawer-backdrop").hidden) return;
+  const wasOpen = !$("drawer-backdrop").hidden;
+  state.drawerGeneration += 1;
   state.drawerMode = null;
   $("drawer-backdrop").hidden = true;
   clearDrawerAlert();
+  if (!wasOpen) return;
   if (state.lastTriggerEl && typeof state.lastTriggerEl.focus === "function") {
     state.lastTriggerEl.focus();
   }
@@ -2057,6 +2289,7 @@ function closeDrawer() {
 
 /* Ship-to-live Deploy Drawer */
 async function openDeployDrawer(triggerEl) {
+  if (!state.selectedId) return;
   state.deploySig = "";
   state.confirmServiceRestart = false;
   openDrawer("deploy", "Ship to live", "Checking release preflight...", `<p class="empty-note">Inspecting Git, verified receipts, migrations, and service health...</p>`, triggerEl);
@@ -2070,9 +2303,12 @@ function deploySignature(dep) {
 }
 
 async function refreshDeployDrawer(force = false) {
-  if (state.drawerMode !== "deploy" || !state.selectedId) return;
+  const projectId = state.selectedId;
+  const generation = state.drawerGeneration;
+  if (!drawerRequestIsCurrent(generation, "deploy", projectId)) return;
   try {
-    const dep = await apiFetch(`/api/projects/${encodeURIComponent(state.selectedId)}/deploy`);
+    const dep = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/deploy`);
+    if (!drawerRequestIsCurrent(generation, "deploy", projectId)) return;
     state.deploy = dep;
     const sig = deploySignature(dep);
     const bodyEmpty = !$("drawer-body").children.length;
@@ -2082,15 +2318,19 @@ async function refreshDeployDrawer(force = false) {
     state.deploySig = sig;
     renderDeployDrawer(dep);
   } catch (err) {
+    if (!drawerRequestIsCurrent(generation, "deploy", projectId)) return;
     $("drawer-body").innerHTML = `<p class="form-error">${esc(err.message)}</p>`;
   }
 }
 
 function renderDeploySteps(steps, nowMs) {
-  if (!steps || !steps.length) return "";
+  const validSteps = Array.isArray(steps)
+    ? steps.filter((st) => st && typeof st === "object" && !Array.isArray(st))
+    : [];
+  if (!validSteps.length) return "";
   return `
     <div class="deploy-step-list">
-      ${steps.map((st) => {
+      ${validSteps.map((st) => {
         const durSec = st.started_ms
           ? Math.max(0, ((st.finished_ms || nowMs || Date.now()) - st.started_ms) / 1000)
           : 0;
@@ -2201,7 +2441,7 @@ function renderDeployDrawer(dep) {
         btns.push(`<button type="button" class="btn btn-ok" data-deploy-mode="verified_now"${busyAttr}>Ship verified ${esc(dep.target_short)} now (keep loop running)</button>`);
       }
       if (dep.ship_modes.includes("stop_and_ship")) {
-        btns.push(`<button type="button" class="btn btn-secondary" data-deploy-mode="stop_and_ship"${busyAttr}>Pause loop &amp; ship</button>`);
+        btns.push(`<button type="button" class="btn btn-secondary" data-deploy-mode="stop_and_ship"${busyAttr}>Stop loop &amp; ship</button>`);
       }
       if (dep.ship_modes.includes("rebuild_and_restart")) {
         btns.push(`<button type="button" class="btn btn-primary" data-deploy-mode="rebuild_and_restart"${busyAttr}>Rebuild &amp; restart live service</button>`);
@@ -2261,21 +2501,26 @@ function renderDeployDrawer(dep) {
   }
 
   let historyHtml = "";
-  if (dep.history && dep.history.length) {
+  const history = Array.isArray(dep.history)
+    ? dep.history.filter((h) => h && typeof h === "object" && !Array.isArray(h))
+    : [];
+  if (history.length) {
     historyHtml = `
       <div class="detail-section">
-        <h3>Release history (${dep.history.length})</h3>
+        <h3>Release history (${history.length})</h3>
         <div class="deploy-step-list">
-          ${dep.history.map((h, idx) => {
+          ${history.map((h, idx) => {
             const bCls = h.status === "succeeded" ? "badge-ok" : h.status === "aborted" ? "badge-warn" : "badge-bad";
-            const shaSpan = h.from_sha && h.target_sha && h.from_sha !== h.target_sha
-              ? `${h.from_sha.slice(0, 8)} -> ${h.target_sha.slice(0, 8)}`
-              : (h.target_sha || "").slice(0, 8);
+            const fromSha = String(h.from_sha ?? "");
+            const targetSha = String(h.target_sha ?? "");
+            const shaSpan = fromSha && targetSha && fromSha !== targetSha
+              ? `${fromSha.slice(0, 8)} -> ${targetSha.slice(0, 8)}`
+              : targetSha.slice(0, 8);
             const historyId = String(h.id || h.started_ms || idx);
             return `
               <details class="deploy-history-item" data-history-id="${esc(historyId)}">
                 <summary>
-                  <span>${esc(formatFinnish(h.finished_ms || h.started_ms))} · <span class="mono">${esc(shaSpan)}</span> (${h.commits_to_ship || 0} commits)</span>
+                  <span>${esc(formatFinnish(h.finished_ms || h.started_ms))} · <span class="mono">${esc(shaSpan)}</span> (${esc(h.commits_to_ship || 0)} commits)</span>
                   <span class="deploy-badge ${bCls}">${esc(h.status)}</span>
                 </summary>
                 <p class="wt-hint history-note">${esc(h.message || "")}${h.backup_path ? ` · Backup: ${esc(h.backup_path)}` : ""}</p>
@@ -2320,19 +2565,23 @@ function renderDeployDrawer(dep) {
 
 async function sendDeployAction(action, mode = "auto") {
   if (!state.selectedId || state.busyDeploy) return;
+  const scope = captureMutationScope();
   state.busyDeploy = true;
   if (state.deploy) renderDeployDrawer(state.deploy);
   try {
-    const res = await apiFetch(`/api/projects/${encodeURIComponent(state.selectedId)}/deploy`, {
+    const res = await apiFetch(`/api/projects/${encodeURIComponent(scope.projectId)}/deploy`, {
       method: "POST",
       body: JSON.stringify({ action, mode }),
     });
-    clearDrawerAlert();
+    if (!scope.projectCurrent()) return;
+    if (scope.drawerCurrent()) clearDrawerAlert();
     showAlert("ok", res.message || (action === "ship" ? "Release pipeline started." : "Cancel requested."));
-    await Promise.all([refreshAll(), refreshDeployDrawer(true)]);
+    const refreshes = [refreshAll()];
+    if (scope.drawerCurrent()) refreshes.push(refreshDeployDrawer(true));
+    await Promise.all(refreshes);
   } catch (err) {
-    reportError(err.message);
-    await refreshDeployDrawer(true);
+    reportMutationError(scope, err.message);
+    if (scope.drawerCurrent()) await refreshDeployDrawer(true);
   } finally {
     state.busyDeploy = false;
     if (state.drawerMode === "deploy" && state.deploy) renderDeployDrawer(state.deploy);
@@ -2341,20 +2590,22 @@ async function sendDeployAction(action, mode = "auto") {
 
 async function sendServiceAction(action) {
   if (!state.selectedId || state.busyAction) return;
+  const scope = captureMutationScope();
   state.busyAction = true;
   if (state.detail) renderGitPanel(state.detail);
   if (state.drawerMode === "deploy" && state.deploy) renderDeployDrawer(state.deploy);
   try {
-    const res = await apiFetch(`/api/projects/${encodeURIComponent(state.selectedId)}/service`, {
+    const res = await apiFetch(`/api/projects/${encodeURIComponent(scope.projectId)}/service`, {
       method: "POST",
       body: JSON.stringify({ action }),
     });
-    clearDrawerAlert();
+    if (!scope.projectCurrent()) return;
+    if (scope.drawerCurrent()) clearDrawerAlert();
     showAlert("ok", res.message || `Service ${action} succeeded.`);
     await refreshAll();
-    if (state.drawerMode === "deploy") await refreshDeployDrawer(true);
+    if (scope.drawerCurrent() && scope.mode === "deploy") await refreshDeployDrawer(true);
   } catch (err) {
-    reportError(err.message);
+    reportMutationError(scope, err.message);
   } finally {
     state.busyAction = false;
     if (state.detail) renderGitPanel(state.detail);
@@ -2382,9 +2633,12 @@ async function sendUpgrade() {
 }
 
 async function openItemDrawer(label, triggerEl) {
-  openDrawer("item", label, "Loading item details...", `<p class="empty-note">Reading item from SQLite...</p>`, triggerEl);
+  if (!state.selectedId) return;
+  const projectId = state.selectedId;
+  const generation = openDrawer("item", label, "Loading item details...", `<p class="empty-note">Reading item from SQLite...</p>`, triggerEl);
   try {
-    const it = await apiFetch(`/api/projects/${encodeURIComponent(state.selectedId)}/items/${encodeURIComponent(label)}`);
+    const it = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/items/${encodeURIComponent(label)}`);
+    if (!drawerRequestIsCurrent(generation, "item", projectId)) return;
     const isActive = state.detail && state.detail.runtime.active_item && state.detail.runtime.active_item.label === it.label;
     const canReopen = !isActive && ["done", "dismissed", "duplicate", "deferred", "blocked"].includes(it.status);
     const canDispose = !isActive && !["done", "dismissed", "duplicate", "working", "verifying"].includes(it.status);
@@ -2454,6 +2708,7 @@ async function openItemDrawer(label, triggerEl) {
       dismissBtn.addEventListener("click", () => sendItemAction(it.label, "dismiss", $("drawer-reason").value));
     }
   } catch (err) {
+    if (!drawerRequestIsCurrent(generation, "item", projectId)) return;
     $("drawer-body").innerHTML = `<p class="form-error">${esc(err.message)}</p>`;
   }
 }
@@ -2470,9 +2725,13 @@ function renderColoredDiff(diffText) {
 }
 
 async function openCommitDrawer(sha, triggerEl) {
-  openDrawer("commit", `Commit ${sha.slice(0, 10)}`, "Loading diff...", `<p class="empty-note">Running git show...</p>`, triggerEl);
+  if (!state.selectedId) return;
+  const projectId = state.selectedId;
+  const commitSha = String(sha ?? "");
+  const generation = openDrawer("commit", `Commit ${commitSha.slice(0, 10)}`, "Loading diff...", `<p class="empty-note">Running git show...</p>`, triggerEl);
   try {
-    const cm = await apiFetch(`/api/projects/${encodeURIComponent(state.selectedId)}/commits/${encodeURIComponent(sha)}`);
+    const cm = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/commits/${encodeURIComponent(commitSha)}`);
+    if (!drawerRequestIsCurrent(generation, "commit", projectId)) return;
     $("drawer-title").textContent = `${cm.short_sha}: ${cm.subject}`;
     $("drawer-subtitle").textContent = `${cm.author} · ${formatFinnish(cm.timestamp_ms)}`;
     $("drawer-body").innerHTML = `
@@ -2483,6 +2742,7 @@ async function openCommitDrawer(sha, triggerEl) {
       </div>
     `;
   } catch (err) {
+    if (!drawerRequestIsCurrent(generation, "commit", projectId)) return;
     $("drawer-body").innerHTML = `<p class="form-error">${esc(err.message)}</p>`;
   }
 }
@@ -2491,7 +2751,7 @@ function openAddModal(triggerEl) {
   state.lastTriggerEl = triggerEl || document.activeElement;
   $("add-item-form").reset();
   $("add-form-error").hidden = true;
-  if (state.detail && state.detail.config.scope.length) {
+  if (state.detail && Array.isArray(state.detail.config.scope) && state.detail.config.scope.length) {
     $("add-area").placeholder = `${state.detail.config.scope[0]}/...`;
   }
   $("add-modal-backdrop").hidden = false;
@@ -2615,6 +2875,8 @@ function applySelectedInstallRepo(idx) {
 /* Reconcile external HEAD drawer */
 function renderReconcileDrawer(res, reason) {
   const preview = res && res.preview ? res.preview : null;
+  const projectId = state.selectedId;
+  const generation = state.drawerGeneration;
   const body = $("drawer-body");
   if (!preview) {
     body.innerHTML = `<pre class="log-box">${esc((res && res.output) || "No preview returned.")}</pre>`;
@@ -2635,7 +2897,7 @@ function renderReconcileDrawer(res, reason) {
     </div>
     <div class="detail-section">
       <h3>Head</h3>
-      <p class="detail-text mono">${esc((preview.previous_head || "").slice(0, 10))} -> ${esc((preview.head || "").slice(0, 10))}</p>
+      <p class="detail-text mono">${esc(String(preview.previous_head ?? "").slice(0, 10))} -> ${esc(String(preview.head ?? "").slice(0, 10))}</p>
     </div>
     <div class="detail-section">
       <h3>Changed since baseline (${Array.isArray(changed) ? changed.length : 0})</h3>
@@ -2657,17 +2919,20 @@ function renderReconcileDrawer(res, reason) {
   const applyBtn = $("btn-apply-reconcile");
   if (applyBtn) {
     applyBtn.addEventListener("click", async () => {
+      if (!drawerRequestIsCurrent(generation, "reconcile", projectId)) return;
       applyBtn.disabled = true;
       applyBtn.textContent = "Applying...";
       try {
-        await apiFetch(`/api/projects/${encodeURIComponent(state.selectedId)}/control`, {
+        await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/control`, {
           method: "POST",
           body: JSON.stringify({ action: "reconcile_apply", reason, expect_head: preview.head }),
         });
+        if (!drawerRequestIsCurrent(generation, "reconcile", projectId)) return;
         closeDrawer();
         showAlert("ok", "Reconciliation applied. Item returns to checks under a fresh baseline.");
         await refreshAll();
       } catch (err) {
+        if (!drawerRequestIsCurrent(generation, "reconcile", projectId)) return;
         setDrawerAlert(err.message);
         applyBtn.disabled = false;
         applyBtn.textContent = "Apply reconcile";
@@ -2682,30 +2947,36 @@ function renderReconcileDrawer(res, reason) {
 
 async function openReconcilePreview(triggerEl) {
   if (!state.selectedId) return;
+  const projectId = state.selectedId;
   const reason = ($("halt-reason").value || "").trim() || "Reviewed external HEAD change in Cockpit";
-  openDrawer("reconcile", "Reconcile external HEAD", state.selectedId, `<p class="empty-note">Previewing reconciliation...</p>`, triggerEl);
+  const generation = openDrawer("reconcile", "Reconcile external HEAD", projectId, `<p class="empty-note">Previewing reconciliation...</p>`, triggerEl);
   try {
-    const res = await apiFetch(`/api/projects/${encodeURIComponent(state.selectedId)}/control`, {
+    const res = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/control`, {
       method: "POST",
       body: JSON.stringify({ action: "reconcile_preview", reason }),
     });
+    if (!drawerRequestIsCurrent(generation, "reconcile", projectId)) return;
     state.reconcilePreview = res;
     renderReconcileDrawer(res, reason);
   } catch (err) {
+    if (!drawerRequestIsCurrent(generation, "reconcile", projectId)) return;
     setDrawerAlert(err.message);
   }
 }
 
 async function runDoctor(triggerEl) {
   if (!state.selectedId) return;
-  openDrawer("doctor", "Doctor", state.selectedId, `<p class="empty-note">Running run.py doctor...</p>`, triggerEl);
+  const projectId = state.selectedId;
+  const generation = openDrawer("doctor", "Doctor", projectId, `<p class="empty-note">Running run.py doctor...</p>`, triggerEl);
   try {
-    const res = await apiFetch(`/api/projects/${encodeURIComponent(state.selectedId)}/doctor`, {
+    const res = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/doctor`, {
       method: "POST",
       body: JSON.stringify({}),
     });
+    if (!drawerRequestIsCurrent(generation, "doctor", projectId)) return;
     $("drawer-body").innerHTML = `<pre class="log-box">${esc(res.output || "No output.")}</pre>`;
   } catch (err) {
+    if (!drawerRequestIsCurrent(generation, "doctor", projectId)) return;
     $("drawer-body").innerHTML = `<pre class="log-box">${esc(err.message)}</pre>`;
   }
 }
@@ -2713,17 +2984,24 @@ async function runDoctor(triggerEl) {
 /* Mutating API calls */
 async function sendControl(action, extra = {}) {
   if (!state.selectedId || state.busyAction) return;
+  const scope = captureMutationScope();
+  const runId = state.detail && state.detail.runtime ? state.detail.runtime.run_id : "";
+  const payload = { action, ...extra };
+  if (runId && ["pause", "resume", "stop", "stop_now", "restart"].includes(action) && payload.expect_run_id === undefined) {
+    payload.expect_run_id = runId;
+  }
   state.busyAction = true;
   if (state.detail) renderControls(state.detail);
   try {
-    const res = await apiFetch(`/api/projects/${encodeURIComponent(state.selectedId)}/control`, {
+    const res = await apiFetch(`/api/projects/${encodeURIComponent(scope.projectId)}/control`, {
       method: "POST",
-      body: JSON.stringify({ action, ...extra }),
+      body: JSON.stringify(payload),
     });
+    if (!scope.projectCurrent()) return;
     showAlert("ok", res.message || (res.output ? res.output.split("\n")[0] : `Action ${action} accepted.`));
     await refreshAll();
   } catch (err) {
-    showAlert("error", err.message);
+    reportMutationError(scope, err.message);
   } finally {
     state.busyAction = false;
     if (state.detail) renderControls(state.detail);
@@ -2751,20 +3029,28 @@ async function sendWorkspaceAction(action, expectHead = "") {
 
 async function sendItemAction(label, action, reason = "") {
   if (!state.selectedId) return;
+  const projectId = state.selectedId;
+  const generation = state.drawerGeneration;
+  const mode = state.drawerMode;
+  const hadDrawer = Boolean(mode && !$("drawer-backdrop").hidden);
+  const mutationUiIsCurrent = () => state.selectedId === projectId
+    && (!hadDrawer || drawerRequestIsCurrent(generation, mode, projectId));
   if ((action === "dismiss" || action === "defer") && !reason.trim()) {
     const gerund = action === "defer" ? "deferring" : "dismissing";
     reportError(`Enter a concrete reason before ${gerund} ${label}.`);
     return;
   }
   try {
-    await apiFetch(`/api/projects/${encodeURIComponent(state.selectedId)}/items/${encodeURIComponent(label)}/action`, {
+    await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/items/${encodeURIComponent(label)}/action`, {
       method: "POST",
       body: JSON.stringify({ action, reason: reason.trim() }),
     });
-    closeDrawer();
+    if (!mutationUiIsCurrent()) return;
+    if (hadDrawer) closeDrawer();
     showAlert("ok", `${label}: ${action} recorded.`);
     await refreshAll();
   } catch (err) {
+    if (!mutationUiIsCurrent()) return;
     reportError(err.message);
   }
 }
@@ -2774,6 +3060,7 @@ async function refreshSelected() {
   if (!state.selectedId) return;
   const pid = state.selectedId;
   const seq = ++state.reqSeq.selected;
+  const drawerGeneration = state.drawerGeneration;
   try {
     const calls = [
       apiFetch(`/api/projects/${encodeURIComponent(pid)}/state`),
@@ -2786,21 +3073,23 @@ async function refreshSelected() {
     const results = await Promise.all(calls);
     if (seq !== state.reqSeq.selected || state.selectedId !== pid) return; // Stale response after project switch.
     state.detail = results[0];
-    renderAll();
-    if (state.drawerMode === "deploy" && results[3]) {
-      state.deploy = results[3];
-      const sig = deploySignature(results[3]);
-      if (sig !== state.deploySig) {
-        renderDeployDrawer(results[3]);
+    try {
+      renderAll();
+      if (state.drawerMode === "deploy" && results[3] && drawerGeneration === state.drawerGeneration) {
+        state.deploy = results[3];
+        const sig = deploySignature(results[3]);
+        if (sig !== state.deploySig) {
+          renderDeployDrawer(results[3]);
+        }
       }
+    } catch (renderError) {
+      showFatalError(`render failed: ${renderError && renderError.message ? renderError.message : String(renderError)}`);
+      return;
     }
   } catch (err) {
-    if (seq !== state.reqSeq.selected) return;
+    if (seq !== state.reqSeq.selected || state.selectedId !== pid) return;
     if (!state.detail) {
-      $("loading-view").hidden = true;
-      $("cockpit").hidden = true;
-      $("error-view").hidden = false;
-      $("error-view-detail").textContent = err.message;
+      showFatalError(err.message || String(err));
     } else {
       $("sync-meta").textContent = "Reconnecting...";
     }
@@ -2845,6 +3134,9 @@ async function refreshAll() {
     $("master-version").textContent = `v${state.masterVersion}`;
 
     if (!state.projects.length) {
+      clearSelectedProjectView();
+      state.selectedId = null;
+      resetViewsForProject();
       $("loading-view").hidden = true;
       $("cockpit").hidden = true;
       $("error-view").hidden = true;
@@ -2856,16 +3148,16 @@ async function refreshAll() {
     const wanted = params.get("project");
     const ids = new Set(state.projects.map((p) => p.id));
     if (!state.selectedId || !ids.has(state.selectedId)) {
+      const previousId = state.selectedId;
+      if (previousId && !ids.has(previousId)) clearSelectedProjectView();
       state.selectedId = wanted && ids.has(wanted) ? wanted : state.projects[0].id;
+      if (previousId !== state.selectedId) resetViewsForProject();
     }
     renderProjectNav();
     await refreshSelected();
   } catch (err) {
     if (!state.detail) {
-      $("loading-view").hidden = true;
-      $("cockpit").hidden = true;
-      $("error-view").hidden = false;
-      $("error-view-detail").textContent = err.message;
+      showFatalError(err.message || String(err));
     } else {
       $("sync-meta").textContent = "Reconnecting...";
     }

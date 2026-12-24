@@ -34,6 +34,7 @@ if str(MASTER_DIR) not in sys.path:
 
 import deploy as deploy_engine  # noqa: E402
 import install as distribution  # noqa: E402
+import lifecycle  # noqa: E402
 import sqlite_backup as sqlite_backup_mod  # noqa: E402
 
 DEFAULT_HOST = "0.0.0.0"
@@ -67,6 +68,7 @@ _SUMMARY_AHEAD_CACHE = {}
 _COMMITS_CACHE = {}
 _SERVICE_PROBE_CACHE = {}
 _BUILD_MTIME_CACHE = {}
+_CLI_COMMAND_CACHE = {}
 _DISCOVER_TTL_S = 5.0
 _GIT_STATE_TTL_S = 3.0
 _SUMMARY_AHEAD_TTL_S = 3.0
@@ -88,6 +90,7 @@ def invalidate_caches():
         _COMMITS_CACHE.clear()
         _SERVICE_PROBE_CACHE.clear()
         _BUILD_MTIME_CACHE.clear()
+        _CLI_COMMAND_CACHE.clear()
 
 
 def _cache_get(store, key, ttl_s):
@@ -262,10 +265,18 @@ def read_active_controller(loop_dir):
     pid = data.get("pid")
     if not _pid_is_controller(pid, loop_dir):
         return None
+    try:
+        pause_state, pause_request = lifecycle.pause_status(loop_dir / ".runtime", data)
+        pause_error = None
+    except ValueError as error:
+        pause_state, pause_request, pause_error = "error", None, str(error)
     return {
         "pid": pid,
         "token": data.get("token", ""),
         "started_ms": to_epoch_ms(data.get("started")),
+        "pause_state": pause_state,
+        "pause_owner": pause_request["owner"] if pause_request else "",
+        "pause_error": pause_error,
     }
 
 
@@ -851,6 +862,23 @@ def inspect_git_and_build(project_id, project_name, config_data, meta, loop_dir,
     return result
 
 
+def _controller_run_state(active, stop_requested, restarting, halted, unconfigured):
+    if restarting:
+        return "restarting"
+    if active and stop_requested:
+        return "stopping"
+    if active:
+        pause_state = active.get("pause_state", "running")
+        if pause_state == "error":
+            return "error"
+        if pause_state in {"pausing", "paused", "resuming"}:
+            return pause_state
+        return "running"
+    if halted:
+        return "halted"
+    return "unconfigured" if unconfigured else "idle"
+
+
 def read_project_summary(proj):
     loop_dir = proj["loop_dir"]
     m_ver = master_version()
@@ -936,18 +964,13 @@ def read_project_summary(proj):
             _cache_put(_SUMMARY_AHEAD_CACHE, ahead_key, worktree_ahead)
 
     has_checks = bool(config_data.get("checks"))
-    if restart_job and restart_job.get("state") in {"stopping", "starting"}:
-        run_state = "restarting"
-    elif active and stop_requested:
-        run_state = "stopping"
-    elif active:
-        run_state = "running"
-    elif halted:
-        run_state = "halted"
-    elif not has_checks and conn is None:
-        run_state = "unconfigured"
-    else:
-        run_state = "idle"
+    run_state = _controller_run_state(
+        active,
+        stop_requested,
+        bool(restart_job and restart_job.get("state") in {"stopping", "starting"}),
+        halted,
+        not has_checks and conn is None,
+    )
 
     return {
         "id": proj["id"],
@@ -1152,18 +1175,13 @@ def read_project_state(proj):
         le["time_ms"] = to_epoch_ms(le.pop("time", None))
         last_error = le
 
-    if restart_job and restart_job.get("state") in {"stopping", "starting"}:
-        run_state = "restarting"
-    elif active and stop_requested:
-        run_state = "stopping"
-    elif active:
-        run_state = "running"
-    elif halted:
-        run_state = "halted"
-    elif not config_data.get("checks") and counts["total_items"] == 0:
-        run_state = "unconfigured"
-    else:
-        run_state = "idle"
+    run_state = _controller_run_state(
+        active,
+        stop_requested,
+        bool(restart_job and restart_job.get("state") in {"stopping", "starting"}),
+        halted,
+        not config_data.get("checks") and counts["total_items"] == 0,
+    )
 
     git_info = inspect_git_and_build(proj["id"], proj["name"], config_data, meta, loop_dir)
     counts["commits_total"] = git_info.get("commits_total", 0)
@@ -1210,6 +1228,9 @@ def read_project_state(proj):
             "started_ms": active["started_ms"] if active else None,
             "stop_requested": stop_requested,
             "stop_immediate": stop_immediate,
+            "pause_state": active.get("pause_state", "idle") if active else "idle",
+            "pause_owner": active.get("pause_owner", "") if active else "",
+            "pause_error": active.get("pause_error") if active else None,
             "halted": halted,
             "stage": current.get("stage", "idle") if current else "idle",
             "active_item": active_item,
@@ -1978,7 +1999,7 @@ def deepseek_guard_state_path():
 
 
 def _deepseek_guard_default_state():
-    return {"enabled": True, "paused": {}, "last_modes": {}, "windows": {}}
+    return {"enabled": True, "paused": {}, "windows": {}}
 
 
 def read_deepseek_guard_state():
@@ -1993,17 +2014,19 @@ def read_deepseek_guard_state():
     paused = raw.get("paused")
     if isinstance(paused, dict):
         for pid, entry in paused.items():
-            if isinstance(pid, str) and isinstance(entry, dict):
-                since = entry.get("since_ms")
-                state["paused"][pid] = {
-                    "since_ms": int(since) if isinstance(since, (int, float)) else 0,
-                    "mode": "once" if entry.get("mode") == "once" else "watch",
-                }
-    last_modes = raw.get("last_modes")
-    if isinstance(last_modes, dict):
-        for pid, mode in last_modes.items():
-            if isinstance(pid, str) and mode in {"watch", "once"}:
-                state["last_modes"][pid] = mode
+            if not isinstance(pid, str) or not isinstance(entry, dict):
+                continue
+            since = entry.get("since_ms")
+            clean = {
+                "since_ms": int(since) if isinstance(since, (int, float)) and not isinstance(since, bool) else 0,
+            }
+            for key in ("run_id", "owner"):
+                value = entry.get(key)
+                if isinstance(value, str) and 1 <= len(value) <= 128:
+                    clean[key] = value
+            if entry.get("pending") in {"pause", "resume"}:
+                clean["pending"] = entry["pending"]
+            state["paused"][pid] = clean
     windows = raw.get("windows")
     if isinstance(windows, dict):
         for pid, win in windows.items():
@@ -2012,8 +2035,11 @@ def read_deepseek_guard_state():
             clean = {
                 key: int(value)
                 for key, value in win.items()
-                if key in {"pre_peak", "stop_now", "resume_fail"} and isinstance(value, (int, float))
+                if key in {"pause_fail", "resume_fail"}
+                and isinstance(value, (int, float)) and not isinstance(value, bool)
             }
+            if isinstance(win.get("run_id"), str) and win["run_id"]:
+                clean["run_id"] = win["run_id"]
             if clean:
                 state["windows"][pid] = clean
     return state
@@ -2055,22 +2081,15 @@ def deepseek_guard_status(now_value=None):
     }
 
 
-def record_deepseek_last_mode(project_id, mode):
-    if mode not in {"watch", "once"}:
-        return
-    with _DEEPSEEK_GUARD_LOCK:
-        state = read_deepseek_guard_state()
-        if state["last_modes"].get(project_id) == mode:
-            return
-        state["last_modes"][project_id] = mode
-        try:
-            write_deepseek_guard_state(state)
-        except OSError:
-            pass
+def _guard_backoff(win, run_id, key, current_ms):
+    if win.get("run_id") != run_id:
+        return False
+    failed_ms = int(win.get(key) or 0)
+    return bool(failed_ms and (current_ms - failed_ms) < DEEPSEEK_GUARD_RESUME_BACKOFF_MS)
 
 
 def deepseek_guard_plan(now_ms_value, projects, state):
-    """Decide guard actions from state alone; no subprocesses or file access."""
+    """Plan same-run graceful pauses and resumes without subprocesses or file access."""
     if not state.get("enabled", True):
         return []
     current_ms = int(now_ms_value)
@@ -2080,43 +2099,50 @@ def deepseek_guard_plan(now_ms_value, projects, state):
     pre_peak = (not peak) and (next_change_ms - current_ms) <= DEEPSEEK_PRE_PEAK_MS
     paused = state.get("paused") or {}
     windows = state.get("windows") or {}
-    last_modes = state.get("last_modes") or {}
     actions = []
     for proj in projects:
         pid = proj["id"]
         active = bool(proj.get("active"))
+        run_id = proj.get("run_id") or ""
+        pause_state = proj.get("pause_state") or ("running" if active else "idle")
         win = windows.get(pid) or {}
         if peak or pre_peak:
-            if not active:
+            if not active or not run_id or pause_state != "running":
                 continue
-            marker = "stop_now" if peak else "pre_peak"
-            if win.get(marker) == next_change_ms:
+            if _guard_backoff(win, run_id, "pause_fail", current_ms):
                 continue
-            mode = last_modes.get(pid) if last_modes.get(pid) in {"watch", "once"} else "watch"
             actions.append({
-                "action": marker,
+                "action": "pause",
                 "project_id": pid,
                 "loop_dir": proj["loop_dir"],
-                "args": ["stop", "--now"] if peak else ["stop"],
+                "args": ["pause", "--owner", "deepseek-guard", "--expect-run-id", run_id],
                 "timeout": 20,
+                "run_id": run_id,
                 "window_ms": next_change_ms,
-                "paused_entry": {"since_ms": current_ms, "mode": mode},
+                "paused_entry": {
+                    "since_ms": current_ms,
+                    "run_id": run_id,
+                    "owner": "deepseek-guard",
+                },
             })
             continue
         entry = paused.get(pid)
-        if active or not isinstance(entry, dict):
+        if (
+            not active or not run_id or not isinstance(entry, dict)
+            or entry.get("run_id") != run_id or entry.get("owner") != "deepseek-guard"
+            or proj.get("pause_owner") != "deepseek-guard"
+            or pause_state not in {"pausing", "paused"}
+        ):
             continue
-        fail_ms = int(win.get("resume_fail") or 0)
-        if fail_ms and (current_ms - fail_ms) < DEEPSEEK_GUARD_RESUME_BACKOFF_MS:
+        if _guard_backoff(win, run_id, "resume_fail", current_ms):
             continue
-        mode = entry.get("mode") if entry.get("mode") in {"watch", "once"} else "watch"
         actions.append({
             "action": "resume",
             "project_id": pid,
             "loop_dir": proj["loop_dir"],
-            "args": ["start"] if mode == "once" else ["start", "--watch"],
-            "timeout": 30,
-            "mode": mode,
+            "args": ["resume", "--owner", "deepseek-guard", "--expect-run-id", run_id],
+            "timeout": 20,
+            "run_id": run_id,
         })
     return actions
 
@@ -2125,39 +2151,123 @@ def deepseek_guard_apply(state, action, ok, now_ms_value):
     """Record one executed guard action into the in-memory state dict."""
     pid = action["project_id"]
     kind = action["action"]
-    win = state.setdefault("windows", {}).setdefault(pid, {})
+    run_id = action["run_id"]
+    windows = state.setdefault("windows", {})
+    win = windows.get(pid) or {}
+    if win.get("run_id") != run_id:
+        win = {"run_id": run_id}
+        windows[pid] = win
+    paused = state.setdefault("paused", {})
+    entry = paused.get(pid)
+    if kind == "pause":
+        if ok:
+            win.pop("pause_fail", None)
+            paused[pid] = dict(action["paused_entry"])
+        else:
+            win["pause_fail"] = int(now_ms_value)
+            if isinstance(entry, dict) and entry.get("run_id") == run_id:
+                paused.pop(pid, None)
+        return
     if kind == "resume":
         if ok:
-            state.setdefault("paused", {}).pop(pid, None)
+            paused.pop(pid, None)
             win.pop("resume_fail", None)
         else:
             win["resume_fail"] = int(now_ms_value)
+            if isinstance(entry, dict):
+                entry.pop("pending", None)
         return
-    win[kind] = int(action["window_ms"])
-    entry = action.get("paused_entry")
-    if entry:
-        state.setdefault("paused", {}).setdefault(pid, dict(entry))
+    raise ValueError(f"unknown DeepSeek guard action: {kind}")
+
+
+def _guard_project(pid, proj):
+    receipt = read_active_controller(proj["loop_dir"])
+    return {
+        "id": pid,
+        "loop_dir": proj["loop_dir"],
+        "active": bool(receipt),
+        "run_id": receipt.get("token", "") if receipt else "",
+        "pause_state": receipt.get("pause_state", "running") if receipt else "idle",
+        "pause_owner": receipt.get("pause_owner", "") if receipt else "",
+    }
+
+
+def _reconcile_guard_state(state, projects):
+    """Drop stale, legacy, manually owned, and already-resumed markers."""
+    by_id = {proj["id"]: proj for proj in projects}
+    paused = state.setdefault("paused", {})
+    changed = False
+    for pid, entry in list(paused.items()):
+        proj = by_id.get(pid)
+        run_id = entry.get("run_id") if isinstance(entry, dict) else None
+        if (
+            not isinstance(entry, dict) or not run_id or not proj or not proj["active"]
+            or proj["run_id"] != run_id
+        ):
+            paused.pop(pid, None)
+            changed = True
+            continue
+        if (
+            proj["pause_state"] in {"running", "resuming"}
+            or proj["pause_owner"] != "deepseek-guard"
+            or entry.get("owner") != "deepseek-guard"
+        ):
+            paused.pop(pid, None)
+            changed = True
+            continue
+        if "pending" in entry:
+            entry.pop("pending", None)
+            changed = True
+    return changed
+
+
+def _journal_guard_action(action):
+    """Persist intent before invoking the CLI so a web crash is recoverable."""
+    with _DEEPSEEK_GUARD_LOCK:
+        state = read_deepseek_guard_state()
+        pid = action["project_id"]
+        existing = state.setdefault("paused", {}).get(pid)
+        if action["action"] == "pause":
+            entry = dict(action["paused_entry"])
+        else:
+            if (
+                not isinstance(existing, dict)
+                or existing.get("run_id") != action["run_id"]
+                or existing.get("owner") != "deepseek-guard"
+            ):
+                return False
+            entry = dict(existing)
+        entry["pending"] = action["action"]
+        state["paused"][pid] = entry
+        write_deepseek_guard_state(state)
+        return True
 
 
 def deepseek_guard_tick(now_ms_value=None):
-    """One guard pass: stop active controllers at peak, resume paused ones off-peak."""
+    """Pause active controllers near peak and resume only guard-owned runs off-peak."""
     with _DEEPSEEK_GUARD_LOCK:
         state = read_deepseek_guard_state()
         if not state["enabled"]:
             return []
     projects = [
-        {
-            "id": pid,
-            "loop_dir": proj["loop_dir"],
-            "active": bool(read_active_controller(proj["loop_dir"])),
-        }
+        _guard_project(pid, proj)
         for pid, proj in discover_projects().items()
     ]
     current_ms = now_ms() if now_ms_value is None else int(now_ms_value)
+    with _DEEPSEEK_GUARD_LOCK:
+        state = read_deepseek_guard_state()
+        if _reconcile_guard_state(state, projects):
+            write_deepseek_guard_state(state)
     actions = deepseek_guard_plan(current_ms, projects, state)
     executed = []
     for action in actions:
-        rc, out, err = run_loop_cli(action["loop_dir"], *action["args"], timeout=action["timeout"])
+        command = action["args"][0]
+        if not _cli_supports_command(action["loop_dir"], command, "--expect-run-id"):
+            rc, out, err = 1, "", f"{command} is unsupported; upgrade this project copy before enabling the guard"
+        elif not _journal_guard_action(action):
+            continue
+        else:
+            rc, out, err = run_loop_cli(action["loop_dir"], *action["args"], timeout=action["timeout"])
         with _DEEPSEEK_GUARD_LOCK:
             latest = read_deepseek_guard_state()
             deepseek_guard_apply(latest, action, rc == 0, now_ms())
@@ -2833,6 +2943,25 @@ def _cli_supports_flag(loop_dir, verb, flag):
     return flag in cached
 
 
+def _cli_supports_command(loop_dir, command, required_flag=None):
+    if command not in {"pause", "resume", "stop"}:
+        return False
+    run_py = Path(loop_dir) / "run.py"
+    runner_py = Path(loop_dir) / "runner.py"
+    try:
+        stamp = (run_py.stat().st_mtime_ns, runner_py.stat().st_mtime_ns)
+    except OSError:
+        stamp = (None, None)
+    key = (str(Path(loop_dir).resolve()), command, stamp, required_flag)
+    if key not in _CLI_COMMAND_CACHE:
+        rc, out, err = run_loop_cli(loop_dir, command, "--help", timeout=10)
+        supported = rc == 0 and (required_flag is None or required_flag in ((out or "") + "\n" + (err or "")))
+        if len(_CLI_COMMAND_CACHE) > 64:
+            _CLI_COMMAND_CACHE.clear()
+        _CLI_COMMAND_CACHE[key] = supported
+    return _CLI_COMMAND_CACHE[key]
+
+
 def upgrade_project(proj):
     loop_dir = Path(proj["loop_dir"])
     if read_active_controller(loop_dir):
@@ -3322,7 +3451,7 @@ def perform_install(body):
     }
 
 
-def _graceful_restart_worker(project_id, loop_dir, watch=True):
+def _graceful_restart_worker(project_id, loop_dir, watch=True, expected_run_id=None):
     def _set(state, message, finished=False):
         with _RESTART_LOCK:
             job = _RESTART_JOBS.setdefault(project_id, {"started_ms": now_ms()})
@@ -3332,20 +3461,33 @@ def _graceful_restart_worker(project_id, loop_dir, watch=True):
                 job["finished_ms"] = now_ms()
 
     try:
-        if read_active_controller(loop_dir):
+        receipt = read_active_controller(loop_dir)
+        if expected_run_id is not None and (
+            not receipt or receipt.get("token") != expected_run_id
+        ):
+            _set("error", "Controller run changed before restart; no replacement was started.", finished=True)
+            return
+        if receipt:
             _set("stopping", "Requested graceful stop; waiting for active phase to finish.")
-            rc, out, err = run_loop_cli(loop_dir, "stop", timeout=20)
+            args = ["stop"]
+            if expected_run_id is not None:
+                args.extend(["--expect-run-id", expected_run_id])
+            rc, out, err = run_loop_cli(loop_dir, *args, timeout=20)
             if rc != 0:
                 _set("error", err or out or f"stop failed (exit {rc})", finished=True)
                 return
             deadline = time.monotonic() + 300
-            while time.monotonic() < deadline:
-                if not read_active_controller(loop_dir):
+            while True:
+                current = read_active_controller(loop_dir)
+                if not current:
                     break
+                if expected_run_id is not None and current.get("token") != expected_run_id:
+                    _set("error", "Controller run changed during restart; the replacement was left untouched.", finished=True)
+                    return
+                if time.monotonic() >= deadline:
+                    _set("error", "Controller did not exit within 300s; use Stop Now if it is stuck.", finished=True)
+                    return
                 time.sleep(1.0)
-            if read_active_controller(loop_dir):
-                _set("error", "Controller did not exit within 300s; use Stop Now if it is stuck.", finished=True)
-                return
         _set("starting", "Starting controller.")
         args = ["start", "--watch"] if watch else ["start"]
         rc, out, err = run_loop_cli(loop_dir, *args, timeout=30)
@@ -3492,7 +3634,8 @@ def make_handler(scan_roots=None):
                 projects = discover_projects(scan_roots)
                 summaries = [read_project_summary(p) for p in projects.values()]
                 # Sort running/stopping/restarting first, then halted, then idle, then name.
-                rank = {"running": 0, "stopping": 1, "restarting": 1, "halted": 2, "idle": 3, "unconfigured": 4}
+                rank = {"running": 0, "stopping": 1, "pausing": 1, "resuming": 1, "restarting": 1,
+                        "paused": 2, "error": 2, "halted": 3, "idle": 4, "unconfigured": 5}
                 summaries.sort(key=lambda s: (rank.get(s["run_state"], 9), -(s["updated_ms"] or 0), s["name"].lower()))
                 self._send_json(
                     HTTPStatus.OK,
@@ -3684,19 +3827,44 @@ def make_handler(scan_roots=None):
 
             if len(parts) == 4 and parts[3] == "control":
                 action = str(body.get("action", "")).strip()
+                expected_run_id = body.get("expect_run_id")
+                if (
+                    action in {"pause", "resume", "stop", "stop_now", "restart"}
+                    and expected_run_id is not None
+                    and (
+                        not isinstance(expected_run_id, str)
+                        or not 1 <= len(expected_run_id) <= 128
+                    )
+                ):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "expect_run_id must be a nonempty string of at most 128 characters"})
+                    return
                 if action == "start":
                     rc, out, err = run_loop_cli(loop_dir, "start", "--watch", timeout=30)
-                    if rc == 0:
-                        record_deepseek_last_mode(proj["id"], "watch")
                 elif action == "start_once":
                     rc, out, err = run_loop_cli(loop_dir, "start", timeout=30)
-                    if rc == 0:
-                        record_deepseek_last_mode(proj["id"], "once")
-                elif action == "pause":
-                    rc, out, err = run_loop_cli(loop_dir, "stop", timeout=20)
-                elif action == "stop_now":
-                    rc, out, err = run_loop_cli(loop_dir, "stop", "--now", timeout=20)
+                elif action in {"pause", "resume", "stop", "stop_now"}:
+                    command = "stop" if action == "stop_now" else action
+                    args = [command]
+                    if action == "stop_now":
+                        args.append("--now")
+                    required_flag = "--expect-run-id" if expected_run_id is not None else None
+                    needs_probe = action in {"pause", "resume"} or expected_run_id is not None
+                    if needs_probe and not _cli_supports_command(loop_dir, command, required_flag):
+                        rc, out, err = 1, "", (
+                            f"{action} with run identity protection is unsupported; upgrade this project copy"
+                            if expected_run_id is not None else
+                            f"{action} is unsupported; upgrade this project copy to enable graceful controller pause"
+                        )
+                    else:
+                        if expected_run_id is not None:
+                            args.extend(["--expect-run-id", expected_run_id])
+                        rc, out, err = run_loop_cli(loop_dir, *args, timeout=20)
                 elif action == "restart":
+                    if expected_run_id is not None and not _cli_supports_command(loop_dir, "stop", "--expect-run-id"):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {
+                            "error": "restart with run identity protection is unsupported; upgrade this project copy",
+                        })
+                        return
                     with _RESTART_LOCK:
                         existing = _RESTART_JOBS.get(proj["id"])
                         if existing and existing.get("state") in {"stopping", "starting"}:
@@ -3709,7 +3877,11 @@ def make_handler(scan_roots=None):
                             "finished_ms": None,
                         }
                     watch = bool(body.get("watch", True))
-                    t = threading.Thread(target=_graceful_restart_worker, args=(proj["id"], loop_dir, watch), daemon=True)
+                    t = threading.Thread(
+                        target=_graceful_restart_worker,
+                        args=(proj["id"], loop_dir, watch, expected_run_id),
+                        daemon=True,
+                    )
                     t.start()
                     self._send_json(
                         HTTPStatus.ACCEPTED,

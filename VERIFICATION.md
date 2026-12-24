@@ -1,11 +1,45 @@
 # Release verification history
 
-Every entry was observed on the sealed master. Test counts come from
-`python3 -B -m unittest discover -s tests -q`; Cockpit counts from
-`python3 -B -m unittest -v web/test_web.py`; seal status from
+Every entry was observed on the sealed master or an exact temporary sealed copy of
+it. Test counts come from `python3 -B -m unittest discover -s tests -q`; Cockpit counts
+from `python3 -B -m unittest -v web/test_web.py`; seal status from
 `python3 -B run.py doctor`. Dates are Finnish local dates. Test fixtures are
 deterministic CLI worker stand-ins over real Git repositories, so a green suite
 proves controller behavior, not that a specific model follows the protocol.
+
+## Release 3.1.10 (24.12.2026)
+
+- Added validated, run-scoped graceful controller `pause` and `resume`. The controller
+  finishes the active phase, saves its checkpoint, and keeps the same PID, run ID and
+  locks alive while paused. STOP takes precedence, including when a checks stage
+  returns with an inflight checkpoint. `.runtime/pause.lock` serializes
+  pause/resume/stop mutations with controller startup and exit publication.
+- Changed the DeepSeek guard from stop/start to owner-scoped graceful pause/resume.
+  Guard calls pin `--expect-run-id`, journal intent, reconcile live receipts, and never
+  start a replacement or issue `stop --now`. Older installed copies without the new
+  commands and flag are reported as unsupported.
+- Manual Cockpit pause/resume/stop/restart actions now pin the displayed run ID.
+  The CLI accepts `--expect-run-id` on stop as well as pause/resume; run-scoped STOP
+  cleanup preserves a replacement run's request and legacy STOP files remain valid.
+- Fixed reproduced SteadyLoop Cockpit crash mechanisms: invalid JSON/object and nested
+  array payloads and null list rows, malformed config/deploy history and numeric
+  identifiers, truthful render errors, project-switch/disappearance cleanup, stale
+  drawer and cross-project mutation responses, and manual fetch failures that
+  previously became unhandled rejections.
+  Added paused/pausing/resuming/error UI states and changed deploy actions to say stop
+  where they actually stop the controller.
+- `web/deploy.py` now ignores non-object JSONL history rows before they reach server
+  `.get()` calls. The optional synthetic Chromium suite is documented in `README.md`
+  and skips cleanly when Playwright or Chromium is unavailable.
+- Verification on the sealed master (51 files, including `web/test_frontend.py`):
+  `python3 -B -m unittest discover -s tests -q` passed **237 tests in 217.242s**;
+  `python3 -B -m unittest -q web/test_web.py` passed **38 tests in 20.364s**;
+  `python3 -B -m unittest -q web/test_frontend.py` passed **29 tests in 56.155s**.
+  The complete pre-commit gate also passed doctor/seal, version, JavaScript and diff
+  checks, the CI path/date guard, and responsive UI measurements with exit 0.
+  Installation-based tests used writable temporary copies from the sealed master.
+  Independent static re-review signed off with no remaining correctness blockers.
+  No optional live provider probes or real autonomous project loops were run.
 
 ## Release 3.1.9 (23.12.2026)
 

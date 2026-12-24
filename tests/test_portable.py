@@ -632,6 +632,141 @@ class PortableTests(unittest.TestCase):
             if (self.home / ".runtime/active.json").exists():
                 os.kill(pid, 15)
 
+    def test_pause_request_validation_and_run_scoped_cleanup(self):
+        runtime = self.home / ".runtime"
+        path = runtime / "PAUSE"
+        path.write_text("{not json")
+        with self.assertRaisesRegex(ValueError, "invalid pause request"):
+            lifecycle.read_pause(runtime)
+        path.write_text(json.dumps({"run_id": "run-a", "requested_ms": 1, "owner": "operator"}))
+        self.assertFalse(lifecycle.clear_pause(runtime, "run-b"))
+        self.assertTrue(path.exists())
+        self.assertTrue(lifecycle.clear_pause(runtime, "run-a"))
+        self.assertFalse(path.exists())
+
+    def test_stop_requests_are_run_scoped(self):
+        config = runner.Config(self.home / "config.json")
+        store = runner.Store(config)
+        controller = runner.Controller(config, store)
+        controller._run_token = "run-a"
+        stop = config.runtime / "STOP"
+        try:
+            stop.write_text(json.dumps({"immediate": True, "run_id": "run-b"}), encoding="utf-8")
+            self.assertFalse(controller.stop_requested())
+            self.assertFalse(controller.stop_requested(immediate=True))
+            self.assertFalse(lifecycle.clear_stop(config.runtime, "run-a"))
+            self.assertTrue(stop.exists())
+            stop.write_text(json.dumps({"immediate": True, "run_id": "run-a"}), encoding="utf-8")
+            self.assertTrue(controller.stop_requested())
+            self.assertTrue(controller.stop_requested(immediate=True))
+            self.assertTrue(lifecycle.clear_stop(config.runtime, "run-a"))
+            self.assertFalse(stop.exists())
+            stop.write_text(json.dumps({"immediate": False}), encoding="utf-8")
+            self.assertTrue(controller.stop_requested())
+            self.assertTrue(lifecycle.clear_stop(config.runtime, "run-a"))
+        finally:
+            store.close()
+
+    def test_stop_precedes_pause_with_inflight_checkpoint(self):
+        self.setup_project("hermes")
+        config = runner.Config(self.home / "config.json")
+        store = runner.Store(config)
+        controller = runner.Controller(config, store)
+        receipt = {"token": "run-stop"}
+        try:
+            with store.db:
+                store.put("current", {"inflight": {"phase": "checks"}})
+            (config.runtime / "PAUSE").write_text(json.dumps({
+                "run_id": "run-stop", "requested_ms": 1, "owner": "operator",
+            }), encoding="utf-8")
+            (config.runtime / "STOP").write_text(json.dumps({"immediate": False}), encoding="utf-8")
+            self.assertEqual(controller._wait_for_pause(receipt), 0.0)
+            self.assertNotIn("pause_state", receipt)
+        finally:
+            store.close()
+
+    def wait_for_pause_state(self, expected, timeout=15):
+        deadline = time.monotonic() + timeout
+        latest = None
+        while time.monotonic() < deadline:
+            result = self.cli("status")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            latest = json.loads(result.stdout)
+            controller = latest.get("controller")
+            if controller and controller.get("pause_state") == expected:
+                return latest
+            time.sleep(0.1)
+        self.fail(f"controller did not reach pause state {expected}: {latest}")
+
+    def test_detached_pause_resume_preserves_run_and_lock(self):
+        self.setup_project("hermes")
+        started = self.cli("start", "--watch")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        original = json.loads(self.cli("status").stdout)["controller"]
+        pid = original["pid"]
+        try:
+            wrong_run = self.cli("pause", "--owner", "deepseek-guard", "--expect-run-id", "replacement-run")
+            self.assertNotEqual(wrong_run.returncode, 0)
+            self.assertFalse((self.home / ".runtime/PAUSE").exists())
+            paused = self.cli("pause", "--owner", "deepseek-guard", "--expect-run-id", original["token"])
+            self.assertEqual(paused.returncode, 0, paused.stderr)
+            current = self.wait_for_pause_state("paused")["controller"]
+            self.assertEqual(current["pid"], pid)
+            self.assertEqual(current["token"], original["token"])
+            self.assertEqual(current["pause_owner"], "deepseek-guard")
+            self.assertTrue((self.home / ".runtime/PAUSE").is_file())
+            second = self.cli("start", "--watch")
+            self.assertNotEqual(second.returncode, 0)
+            wrong_run_resume = self.cli("resume", "--owner", "deepseek-guard", "--expect-run-id", "replacement-run")
+            self.assertNotEqual(wrong_run_resume.returncode, 0)
+            self.assertTrue((self.home / ".runtime/PAUSE").is_file())
+            wrong_owner = self.cli("resume", "--owner", "operator")
+            self.assertNotEqual(wrong_owner.returncode, 0)
+            self.assertTrue((self.home / ".runtime/PAUSE").is_file())
+            resumed = self.cli("resume", "--owner", "deepseek-guard", "--expect-run-id", original["token"])
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            running = self.wait_for_pause_state("running")["controller"]
+            self.assertEqual(running["pid"], pid)
+            self.assertEqual(running["token"], original["token"])
+            self.assertFalse((self.home / ".runtime/PAUSE").exists())
+        finally:
+            self.cli("stop", "--now")
+            deadline = time.monotonic() + 8
+            while (self.home / ".runtime/active.json").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if (self.home / ".runtime/active.json").exists():
+                os.kill(pid, 15)
+
+    def test_stop_overrides_pause_and_cleans_request(self):
+        self.setup_project("hermes")
+        started = self.cli("start", "--watch")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        original = json.loads(self.cli("status").stdout)["controller"]
+        pid = original["pid"]
+        try:
+            self.assertEqual(self.cli("pause").returncode, 0)
+            self.wait_for_pause_state("paused")
+            wrong_stop = self.cli("stop", "--expect-run-id", "replacement-run")
+            self.assertNotEqual(wrong_stop.returncode, 0)
+            self.assertTrue((self.home / ".runtime/active.json").exists())
+            self.assertFalse((self.home / ".runtime/STOP").exists())
+            stopped = self.cli("stop", "--expect-run-id", original["token"])
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            deadline = time.monotonic() + 8
+            while (self.home / ".runtime/active.json").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse((self.home / ".runtime/active.json").exists())
+            self.assertFalse((self.home / ".runtime/PAUSE").exists())
+            status = json.loads(self.cli("status").stdout)
+            self.assertEqual(status["last_run"]["outcome"], "stopped")
+            self.assertEqual(status["last_run"]["token"], original["token"])
+            expired_stop = self.cli("stop", "--expect-run-id", original["token"])
+            self.assertNotEqual(expired_stop.returncode, 0)
+        finally:
+            self.cli("stop", "--now")
+            if (self.home / ".runtime/active.json").exists():
+                os.kill(pid, 15)
+
     def test_start_does_not_report_success_if_controller_pauses_during_handoff(self):
         self.setup_project("hermes")
         def paused_start(config, *args):

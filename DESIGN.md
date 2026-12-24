@@ -218,8 +218,8 @@ across every installed project:
 - Read-only SQLite and Git telemetry with server-side pagination and search across
   items, ledger, dispositions, events, discovery coverage, commits, and logs
   (worker, controller, deploy, and matched systemd/Docker service logs).
-- Lifecycle controls (`start`, `start --watch`, `stop`, `stop --now`, graceful
-  restart, `retry`, `abandon`, `reconcile` preview/apply, `workspace` create/sync/
+- Lifecycle controls (`start`, `start --watch`, `pause`, `resume`, `stop`, `stop --now`,
+  graceful restart, `retry`, `abandon`, `reconcile` preview/apply, `workspace` create/sync/
   integrate, `doctor`, in-UI upgrades with SQLite backup, and an `Install repo`
   wizard).
 - Declarative ship-to-live releases (`loop/deploy.json`): validates receipts before
@@ -241,6 +241,39 @@ and exits with `0` on clean terminal states or `2` on `blocked`, `error`, or
 `lost`. Any calling agent or terminal supervisor can register `wait --run-id` as
 its completion watcher; detachment alone cannot guarantee notifications across host
 outages.
+
+## Graceful controller pause
+
+`pause` writes a validated `.runtime/PAUSE` request containing `run_id`,
+`requested_ms` and an `owner`. It is only a request until the controller finishes the
+current `_advance()` stage. At that boundary the controller re-saves `meta.current`,
+requires no `inflight` worker, records `pause_state: paused` in `active.json`, and
+waits without calling another stage. The PID, run ID, SQLite run row and workspace
+locks remain alive; `wait --run-id` remains pending and a second start is refused.
+
+Removing the matching request is `resume`. The controller marks itself running and
+continues the same run, never a replacement process. Pause time is excluded from
+watch-idle deadlines, and completion/limit returns are delayed until after resume.
+STOP retains precedence in every state, including an already-paused controller.
+Startup discards valid stale requests, while malformed requests fail closed for
+inspection. A process crash while paused leaves a clean checkpoint but cannot resume
+the same PID, so the guard marks the old marker stale instead of starting another run.
+
+The DeepSeek guard owns requests marked `owner: deepseek-guard`. It journals intent
+before CLI invocation and reconciles it with the live receipt on the next tick. It
+resumes only a matching active run and owner off-peak. Guard CLI calls carry
+`--expect-run-id` and lifecycle revalidates that identity immediately before changing
+`PAUSE`, so a replacement run is refused rather than deliberately paused or resumed.
+`.runtime/pause.lock` serializes those mutations with `active.json` publication at
+startup and removal at exit, closing the controller-handoff race. Manual Cockpit
+lifecycle actions use the same identity pin. `stop` also accepts `--expect-run-id`
+and writes `run_id` into STOP; the controller honors only its matching run, and exit
+cleanup cannot erase a replacement run's STOP. Startup explicitly clears stale STOP
+state before publishing a new run. Legacy STOP files without `run_id` remain valid.
+Manual pauses, legacy entries, run-ID mismatches and inactive controllers are never
+resumed, and the guard never issues `stop --now` or `start`. Older project copies
+without `pause`/`resume` are reported as unsupported rather than using the old
+stop/start behavior.
 
 ## Counterexamples and protections
 
